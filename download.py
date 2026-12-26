@@ -1,0 +1,41 @@
+"""Download the weights and the tokenizer of LFM3-1.7B into local/ (1.1 GB)."""
+import hashlib
+from pathlib import Path
+import sys
+import urllib.request
+
+LOCAL = Path(__file__).resolve().parent / "local"
+FILES = {
+    "model.gguf": ("https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/cd0c74c575b5c416f3011b5b4c298077f26ca8c2/LFM3-1.7B-QAD-Q4_0.gguf",
+                   "43a7d09a0e9cba91b63eb7052488b9564569bddfd65754d2e426465e572a7452"),
+    "tokenizer.json": ("https://huggingface.co/LiquidAI/LFM3-1.7B/resolve/f72dfe953f534820b0cbbbff63b003fd2d43ced5/tokenizer.json",
+                       "7e226e34bface23ccf6e495d157bf77186c1c30a7659880e1a8994db528c3701"),
+}
+
+
+def fetch(name, url, sha256):
+    """Download `url` to local/`name` unless it is there, and check its hash."""
+    path = LOCAL / name
+    if path.is_file():
+        return path
+    LOCAL.mkdir(exist_ok=True)
+    part, digest, done = path.with_name(name + ".part"), hashlib.sha256(), 0
+    with urllib.request.urlopen(url) as source, part.open("wb") as out:
+        total = int(source.headers["Content-Length"])
+        while block := source.read(1 << 20):
+            out.write(block)
+            digest.update(block)
+            done += len(block)
+            if sys.stdout.isatty():
+                print(f"\r{name}: {done >> 20} / {total >> 20} MB", end="", flush=True)
+    print(f"\r{name}: {done >> 20} MB" + " " * 12)
+    if digest.hexdigest() != sha256:
+        part.unlink()
+        raise SystemExit(f"{name}: the SHA-256 does not match")
+    part.replace(path)
+    return path
+
+
+if __name__ == "__main__":
+    for name, source in FILES.items():
+        fetch(name, *source)

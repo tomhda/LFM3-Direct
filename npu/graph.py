@@ -7,10 +7,10 @@ import sys
 import numpy as np
 from aie.extras.context import mlir_mod_ctx
 from aie.extras import types as T
-from aie.extras.dialects.ext import arith, memref
+from aie.extras.dialects import arith, memref
 from aie.dialects.aie import *
 from aie.dialects.aiex import *
-from aie.helpers.dialects.ext.scf import _for as loop
+from aie.helpers.dialects.scf import _for as loop
 
 stride, chunks, rounds = map(int, sys.argv[1:4])  # chunks between cores, chunks sent per core, result rounds
 i32 = lambda n: np.ndarray[(n,), np.dtype[np.int32]]
@@ -25,7 +25,7 @@ with mlir_mod_ctx() as ctx:
     @device(AIEDevice.npu2)
     def design():
         n32 = np.int32
-        f = {name: external_func(name, inputs=args) for name, args in dict(
+        f = {name: external_func(name, inputs=args, link_with="lfm3.o") for name, args in dict(
             init_state=[i32(W), i32(STAGE), f32(2048)],
             init_x=[i32(W), i32(STAGE), i32(NARROW), i32(WIDE)],
             clear_acc=[f32(32)],
@@ -61,7 +61,7 @@ with mlir_mod_ctx() as ctx:
             own, acc = buffer(t, f32(384), name=f"own{n}"), buffer(t, f32(32), name=f"acc{n}")
             block = buffer(t, i32(BLOCK), name=f"block{n}")
 
-            @core(t, "lfm3.o", stack_size=3072)
+            @core(t, stack_size=3072)
             def body():
                 field = lambda i: memref.load(stage, [arith.constant(i, index=True)])
                 number = lambda i: arith.index_cast(i, to=T.i32())

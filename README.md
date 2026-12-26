@@ -1,149 +1,93 @@
 # lfm3-direct
 
-LFM3-1.7B inference engine for the AMD Ryzen AI NPU (XDNA2) with its own NPU kernel. FastFlowLM と Ryzen AI Software は使わない。
+LFM3-1.7B inference engine for the AMD Ryzen AI NPU (XDNA 2), built on its own NPU kernels.
 
-- 重みは LiquidAI の GGUF（Q4_0）を直接読み込む。変換済みモデルは不要。
-- 全 24 層の行列積、RMSNorm、残差の加算、SiLU、短い畳み込みと、出力層（Q6_K）を NPU で実行する。CPU（AVX-512）は埋め込みの参照と、RoPE を含む Attention を実行する。
-- 生成では 1 トークン、プロンプト処理では 32 トークンあたり、NPU の実行は 12 回。1 回の実行が、ある層の Attention の直後から次の Attention の直前までを処理する。
-- KV キャッシュと畳み込みの状態を保持し、マルチターンの会話では、コンテキストに無いトークンだけを処理する。
+[日本語](docs/ja/README.md) · [How it works](docs/how-it-works.md)
 
-## 使い方
+- Runs [LiquidAI/LFM3-1.7B-GGUF](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF) (Q4_0) directly, without FastFlowLM or Ryzen AI Software.
+- Offloads all matrix products, normalizations, short convolutions and the output layer to the NPU. Attention runs on the CPU.
+- Reuses the KV cache and the convolution states across the turns of a conversation.
 
-```powershell
-..\LFM3-1.7B-LoRA\.venv\Scripts\python.exe chat.py "日本の首都はどこですか？"
-```
+## Performance
 
-引数なしで起動すると対話モードになり、それまでのやり取りを保持したまま続けて質問できる。
+| Prompt tokens | Prefill (s)<br>lfm3-direct | Prefill (s)<br>FastFlowLM 1.0.17 | Decode (tok/s)<br>lfm3-direct | Decode (tok/s)<br>FastFlowLM 1.0.17 |
+|---:|---:|---:|---:|---:|
+| 127 | 0.084 | 0.832 | 57.3 | 43.0 |
+| 435 | 0.256 | 0.583 | 57.8 | 42.5 |
+| 1,037 | 0.622 | 0.905 | 55.0 | 42.1 |
 
-| 入力・オプション | 動作 |
-|---|---|
-| `/new` | 新しい会話を始める |
-| 空行 | 終了する |
-| `--no-think` | 思考モードを無効にする |
-| `--context` | コンテキスト長（既定 4096） |
-| `--max-tokens` | 1 回の回答の上限（既定 1024） |
+Medians of 6 runs with 128 generated tokens on a Ryzen AI 7 PRO 350, NPU power mode Performance.
 
-コンテキストに収まらなくなると、古いやり取りから順に外す。過去の回答は、モデルのチャットテンプレートと同じく、思考を除いてコンテキストに残す。
+[Measurements by context length and conversation turn](docs/how-it-works.md#performance) · [Accuracy against transformers](docs/how-it-works.md#accuracy)
 
-## 結果
+## Requirements
 
-AMD Ryzen AI 7 PRO 350、メモリ 32 GB、NPU ドライバー 32.0.20102.4480、2026-12-26。
+- Windows 11 on a processor with an XDNA 2 NPU. Tested on a Ryzen AI 7 PRO 350 with 32 GB of memory and NPU driver 32.0.20102.4480.
+- About 3.5 GB of free memory with the default context of 4,096 tokens.
+- 64-bit Python 3.12.
+- [Build Tools for Visual Studio](https://visualstudio.microsoft.com/downloads/) with the "Desktop development with C++" workload.
 
-### 数値精度
-
-transformers の LFM3 実装（float32、同じ GGUF の重み）と、同じトークン列の同じ位置で比べた結果。プロンプト 4 種（19〜442 トークン）と、続けて貪欲法で生成した 232 トークンを使う。
-
-| 処理 | 位置 | argmax の一致 | logits の相対 L2 誤差（プロンプト別の中央値） |
-|---|---|---:|---:|
-| 全て 1 トークンずつ | 生成した 232 トークン | 232 / 232 | |
-| 全て 1 トークンずつ | プロンプトを含む全 744 位置 | 734 / 744 | 0.0022〜0.0038（8 位置ごと） |
-| プロンプトを 32 トークンずつ | プロンプトの末尾以降の 236 位置 | 236 / 236 | 0.0024〜0.0028 |
-
-32 トークンずつの処理では、プロンプトの途中で別のトークン列を処理し、保存した状態に戻ってから残りを処理している。
-
-442 トークンのプロンプトでは、transformers の行列積の入力を bfloat16 に丸めるだけで、argmax が 7 位置で変わり、logits の相対 L2 誤差の中央値が 0.0039 になった。
-
-### 生成速度
-
-128 トークンの貪欲法による生成。プロンプト 2 種、各 2 回。NPU の電源モードは Performance。
-
-| 実装 | tok/s |
-|---|---:|
-| lfm3-direct | 62.0〜62.6 |
-| FastFlowLM 1.0.17（LFM3-1.7B-NPU2-Turbo の Compatible） | 49.6〜50.8 |
-
-lfm3-direct の 1 トークンの内訳は、NPU の実行 15.5〜15.6 ms、Attention 0.2 ms。同じ日の別の時刻の測定（96 トークン、4 回）では 59.6〜61.4 tok/s、NPU の実行は 15.8〜16.2 ms だった。さらに別の時刻の測定（96 トークン、4 回）では 53.0〜54.1 tok/s、NPU の実行は 17.9〜18.3 ms だった。電源モードが Default の場合は 57.7〜58.5 tok/s。
-
-Attention の時間はコンテキストの長さに比例して増える（Performance、各 32 トークン）。
-
-| 位置 | tok/s | NPU (ms) | Attention (ms) |
-|---:|---:|---:|---:|
-| 128 | 59.3 | 16.21 | 0.33 |
-| 512 | 57.7 | 16.18 | 0.77 |
-| 1024 | 54.9 | 16.60 | 1.24 |
-| 2048 | 53.0 | 16.30 | 2.20 |
-
-### マルチターンの会話
-
-50 行の表を渡し、続けて 2 回質問したときの、入力の処理時間。Performance、各 2 回。
-
-| モード | ターン | 入力トークン数 | 処理したトークン数 | 時間 (秒) |
-|---|---:|---:|---:|---:|
-| 思考なし | 1 | 717 | 717 | 0.41 |
-| 思考なし | 2 | 796 | 19 | 0.04 |
-| 思考なし | 3 | 846 | 18 | 0.04 |
-| 思考あり | 1 | 716 | 716 | 0.41 |
-| 思考あり | 2 | 1277 | 561 | 0.38〜0.42 |
-| 思考あり | 3 | 1308 | 31 | 0.04 |
-
-思考ありでは、前のプロンプトの末尾の状態に戻り、思考を除いた回答から処理し直す。
-
-### プロンプト処理
-
-プロンプトの入力から最初の logits が出るまでの時間。同じプロンプト、Performance、各 4 回。FastFlowLM の値は、API が返す `prefill_duration_ttft`。トークン数は lfm3-direct の値で、FastFlowLM の集計では 1 少ない。
-
-| トークン数 | lfm3-direct (秒) | FastFlowLM 1.0.17 (秒) |
-|---:|---:|---:|
-| 136 | 0.11〜0.13 | 0.45〜0.47 |
-| 444 | 0.27〜0.30 | 0.59〜0.62 |
-| 1032 | 0.65〜0.73 | 0.92〜0.96 |
-
-lfm3-direct は、最後の 1 トークンを除いて 32 トークンごとに NPU を 12 回実行する。NPU の時間は 32 トークンあたり 13.6〜16.0 ms（444 トークンと 1032 トークンの測定）。Attention の時間は 444 トークンで 41〜48 ms、1032 トークンで 151〜170 ms。
-
-## 構成
-
-| パス | 内容 |
-|---|---|
-| `npu/lfm3.cc` | 生成用の AIE2P のカーネル（行列積、正規化、SiLU、短い畳み込み） |
-| `npu/prompt.cc` | プロンプト処理用のカーネル（同じ計算を 32 トークン分まとめて行う） |
-| `npu/product.py` | プロンプト処理の行列積のアセンブリを、命令の割り付け表から生成する |
-| `npu/simd.h` | 2 つのカーネルに共通の演算 |
-| `npu/layout.h` | NPU とホストが共有するデータ配置 |
-| `npu/graph.py` | 生成用の 16 コアの配置とデータフロー、実行時の命令列（IRON / mlir-aie） |
-| `npu/prompt_graph.py` | プロンプト処理用の配置とデータフロー、命令列 |
-| `npu/build.sh` | WSL の mlir-aie 環境で xclbin と命令列をビルドする |
-| `engine/engine.cpp` | GGUF の読み込み、重みの並べ替え、XRT の実行、Attention |
-| `engine/build.py` | `build/engine.dll` をビルドする（MSVC） |
-| `engine/lfm3.py` | Python バインディング |
-| `check_model.py` | transformers の LFM3 実装との照合 |
-| `graph.py`、`dot.cc`、`host.cpp`、`check.py`、`compare.py` | bfloat16 の行列ベクトル積の試作 |
-
-### データフロー
-
-- 16 コアを使う。各シムの 2 本の MM2S チャネルが、それぞれ 1 コアに重みを送る。コアは行を 32 行単位で分担する。
-- ストリームには重みのほかに、次に行う計算の記述、正規化の重み、畳み込みの状態が並ぶ。このため、1 つの xclbin で全ての層を実行できる。
-- 計算結果は、隣接する 4 コアが共有メモリで集め、1 つのメモリタイルが 4 組を連結し、全コアとホストに同じストリームで配信する。各コアは残差の全体を保持し、次の行列積の入力を自分で作る。
-- 実行の種類は 4 つ（最初、途中、最後、出力層を省いた最後）で、命令列だけが異なる。
-
-プロンプト処理は別の xclbin で実行し、32 コアを使う。上下に隣接する 2 コアが 1 組になり、1 回の重みの転送を 32 トークンの計算に使う。
-
-- 重みは組の下側のコアのメモリに届き、両方のコアが共有メモリとして読む。各コアが 16 トークンずつ担当する。
-- 各コアは、自分が担当する行の残差と、次の行列積の入力だけを保持する。
-- 512 列分の重みを計算するたびに、2 段のメモリタイルが 16 組の入力を連結し、担当するトークンが同じ 16 コアに配信する。
-- 重みは 32 行 × 256 列の単位（4,608 バイト）で、8 行 × 32 列ごとに並べ替えた 4 ビットの値と、bfloat16 のスケールからなる。NPU はロード命令で値を 8 ビットに展開する。この形式の重みは生成用とは別に持ち、816 MB を使う。
-- 最後の 1 トークンは生成用の経路で処理し、logits を得る。
-
-Attention は 4 スレッドで実行する。`engine.dll` は、スレッドが低速なコアに割り当てられないように、呼び出し元のプロセスの EcoQoS を無効にする。
-
-### コンテキストの再利用
-
-`Engine.read()` は、渡されたトークン列とコンテキストの先頭からの共通部分を調べ、残りだけを処理する。途中から異なる場合は、直前の `read()` の末尾に戻る。KV キャッシュは位置を戻すだけで再利用できる。畳み込みは直近 6 トークンの状態を使うので、`read()` の末尾で 13 層分の状態（0.7 MB）を保存しておき、戻るときに書き戻す。
-
-### 数値の扱い
-
-- Q4_0 の重みは 32 行 × 32 列のブロックで、行ごとの bfloat16 のスケール 32 個と 4 ビットの値 1,024 個からなる（576 バイト）。GGUF のスケールは bfloat16 で誤差なく表現できる。
-- Q6_K の出力層は、値を 1 バイトずつに展開し、16 列ごとのスケールを bfloat16 に丸める。
-- 生成では、重みの値 `q` は `0x4300 | q` として bfloat16 の `128 + q` に変換し、入力の合計から求めた補正値でオフセットを除く。
-- 積和は float32 で累積する。float32 同士の積は、上位と下位の 2 つの bfloat16 に分けて計算する。行列積の入力は bfloat16 に丸める。
-- プロンプト処理では、行列積の入力を 2 つの bfp16（8 値で指数を共有し、仮数が 8 ビット）の和で表す。
-
-ロード時に、最初の実行の各段階と出力層を CPU の float32 の計算と照合し、相対 L2 誤差が 0.01 以上ならエラーで停止する。
-
-## ビルド
+## Setup
 
 ```powershell
-wsl bash npu/build.sh
-..\LFM3-1.7B-LoRA\.venv\Scripts\python.exe engine/build.py
+git clone https://github.com/tomhda/lfm3-direct.git
+cd lfm3-direct
+py -3.12 -m venv .venv
+.venv\Scripts\python -m pip install -r requirements.txt -r requirements-build.txt
+.venv\Scripts\python download.py
+.venv\Scripts\python build.py
 ```
 
-`local/` に `model.gguf`（LFM3-1.7B Q4_0）、`tokenizer.json`、XRT のヘッダーと `xrt_coreutil.lib` を置く。
+`requirements-build.txt` installs the compilers for the NPU, [mlir-aie](https://github.com/Xilinx/mlir-aie) 1.5.0 and [Peano](https://github.com/Xilinx/llvm-aie) (634 MB to download, 1.8 GB installed). `download.py` fetches the weights and the tokenizer (1.1 GB). `build.py` fetches the [XRT](https://github.com/Xilinx/XRT) SDK (71 MB) and builds the NPU kernels and `engine.dll` in about 20 seconds.
+
+## Usage
+
+```powershell
+.venv\Scripts\python chat.py "Why is the sky blue?"
+```
+
+Without a question, `chat.py` starts an interactive conversation.
+
+| Input or option | Effect |
+|---|---|
+| `/new` | Start a new conversation |
+| Empty line | Exit |
+| `--no-think` | Disable reasoning |
+| `--context` | Context length in tokens (default 4096) |
+| `--max-tokens` | Maximum length of an answer (default 1024) |
+| `--temperature` | Sampling temperature (default 0.1); 0 selects greedy decoding |
+
+When a conversation no longer fits in the context, the oldest questions and answers are removed.
+
+### Python
+
+```python
+import sys
+sys.path.insert(0, "engine")
+from lfm3 import Engine
+from tokenizers import Tokenizer
+
+tokenizer = Tokenizer.from_file("local/tokenizer.json")
+prompt = "<|startoftext|><|im_start|>user\nWhat is the capital of Japan?<|im_end|>\n<|im_start|>assistant\n<think></think>"
+engine = Engine(context=4096)
+logits = engine.read(tokenizer.encode(prompt, add_special_tokens=False).ids)
+answer = []
+while (token := int(logits.argmax())) != 124900:  # <|im_end|>
+    answer.append(token)
+    logits = engine.step(token)
+print(tokenizer.decode(answer))
+engine.close()
+```
+
+`read()` takes the whole context and processes only the tokens that follow the part already held by the engine. `step()` appends one token.
+
+### Accuracy check
+
+```powershell
+.venv\Scripts\python -m pip install -r requirements-check.txt
+.venv\Scripts\python check_model.py
+```
+
+## License
+
+The code is available under the [MIT License](LICENSE). The weights and the tokenizer are distributed by Liquid AI under the [LFM Open License v1.0](https://huggingface.co/LiquidAI/LFM3-1.7B/blob/main/LICENSE).

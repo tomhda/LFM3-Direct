@@ -1,5 +1,5 @@
 """Chat with LFM3-1.7B on the NPU engine."""
-import argparse, os, sys, time
+import argparse, ctypes, os, sys, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -12,6 +12,10 @@ STOP, THINK, END_THINK = 124900, 124901, 124902
 GRAY, NORMAL = ("\x1b[90m", "\x1b[0m") if sys.stdout.isatty() else ("", "")
 if GRAY:
     os.system("")  # makes the Windows console accept the color codes
+
+
+JAPANESE = ctypes.windll.kernel32.GetUserDefaultUILanguage() & 0x3FF == 0x11  # the display language of Windows
+say = lambda english, japanese: print(japanese if JAPANESE else english)
 
 
 def sample(logits, seen, banned, rng, temperature, top_k=50, penalty=1.1):
@@ -42,7 +46,7 @@ class Chat:
         think = [THINK, END_THINK] if args.no_think else [THINK]
         room = args.context - min(args.max_tokens, args.context // 4) - len(start + user + think)
         if room < 0:
-            print(f"[質問が長すぎます。{-room} トークン以上短くしてください]")
+            say(f"[The question is too long. Shorten it by at least {-room} tokens]", f"[質問が長すぎます。{-room} トークン以上短くしてください]")
             return
         dropped = 0
         while sum(map(len, self.turns)) > room:
@@ -50,7 +54,7 @@ class Chat:
             dropped += 1
         ids = start + sum(self.turns, []) + user + think
         if dropped:
-            print(f"[長くなったため、古いやり取りを {dropped} 件外しました]")
+            say(f"[The conversation is too long. Removed the {dropped} oldest questions and answers]", f"[長くなったため、古いやり取りを {dropped} 件外しました]")
 
         begin = time.perf_counter()
         y = self.engine.read(ids)
@@ -78,7 +82,10 @@ class Chat:
         if not args.no_think:
             part = [] if thinking else self.encode(self.tok.decode(part, skip_special_tokens=False).strip())
         self.turns.append(user + [THINK, END_THINK] + part + self.encode("<|im_end|>\n"))
-        print(f"{NORMAL}\n[入力 {len(ids)} トークン（{self.engine.reused} トークンは前回の続き）、{ready - begin:.2f} 秒。生成 {count} トークン、{count / (done - ready):.1f} tok/s]")
+        print(NORMAL)
+        speed = count / (done - ready)
+        say(f"[prompt: {len(ids)} tokens ({self.engine.reused} already in the context), {ready - begin:.2f} s; answer: {count} tokens, {speed:.1f} tok/s]",
+            f"[入力 {len(ids)} トークン（{self.engine.reused} トークンは前回の続き）、{ready - begin:.2f} 秒。生成 {count} トークン、{speed:.1f} tok/s]")
 
 
 def main():
@@ -90,12 +97,15 @@ def main():
     p.add_argument("--temperature", type=float, default=0.1)
     p.add_argument("--seed", type=int, default=1234)
     args = p.parse_args()
+    for name, script in ("local/model.gguf", "download.py"), ("local/tokenizer.json", "download.py"), ("build/engine.dll", "build.py"):
+        if not (ROOT / name).is_file():
+            raise SystemExit(f"{name} is missing: python {script}")
     engine = Engine(context=args.context)
     chat = Chat(engine, Tokenizer.from_file(str(ROOT / "local/tokenizer.json")), args)
     if args.question:
         chat.ask(" ".join(args.question))
     else:
-        print("空行で終了、/new で新しい会話を始めます。")
+        say("An empty line ends the program, /new starts a new conversation.", "空行で終了、/new で新しい会話を始めます。")
         while True:
             print("\n> ", end="", flush=True)
             question = sys.stdin.readline().strip()

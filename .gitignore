@@ -1,12 +1,4 @@
 local/
-__pycache__/
-*.bin
-*.xclbin
-*.exe
-*.obj
-*.log
-*times.json
-validation.txt
-recheck.txt
-*.gguf
 build/
+.venv/
+__pycache__/

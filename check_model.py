@@ -5,7 +5,7 @@ import gc, json, sys, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-sys.path[:0] = [str(ROOT / "local"), str(ROOT / "engine")]
+sys.path.insert(0, str(ROOT / "engine"))
 import gguf
 import numpy as np
 import torch

@@ -7,10 +7,8 @@ one for each half of the tokens, and send every core the x values it needs. The 
 import sys
 import numpy as np
 from aie.extras.context import mlir_mod_ctx
-from aie.dialects import memref
 from aie.dialects.aie import *
 from aie.dialects.aiex import *
-from aie.ir import IntegerType, MemRefType, TypeAttr
 
 pieces, results = map(int, sys.argv[1:3])  # pieces sent per pair, result groups per core
 i32 = lambda n: np.ndarray[(n,), np.dtype[np.int32]]
@@ -42,7 +40,7 @@ with mlir_mod_ctx() as ctx:
         pairs = [[tile(n // 2, 2 + n % 2 * 2 + k) for k in range(2)] for n in range(PAIRS)]
         typed = lambda name, words: (f32 if is_float(name) else i32)(words)
         words = {k: n for k, (_, n) in {**FIRST, **SECOND}.items()}
-        run = external_func("run", inputs=[typed(k, words[k]) for k in ORDER.format(0).split()] + [np.int32])
+        run = external_func("run", inputs=[typed(k, words[k]) for k in ORDER.format(0).split()] + [np.int32], link_with="prompt.o")
 
         def channels(bd, rings):
             """rings: (direction, channel, blocks). blocks: an endless ring of (buffer, offset, words, dimensions, acquire, release);
@@ -55,7 +53,7 @@ with mlir_mod_ctx() as ctx:
                     with bd[at + j]:
                         # A block has to name both locks: without `take` the acquire is disabled, without `give` the lock stays as it is.
                         use_lock(take or give, LockAction.AcquireGreaterEqual, value=1, **({} if take else dict(acq_en=False)))
-                        dma_bd(memory, offset=offset, len=size, **(dict(dimensions=dimensions) if dimensions else {}))
+                        dma_bd(memory, *(zip(*dimensions) if dimensions else ()), offset=offset, transfer_len=size)
                         use_lock(give or take, LockAction.Release, value=1 if give else 0)
                         next_bd(bd[at + (j + 1) % len(blocks)])
                 at += len(blocks)
@@ -119,12 +117,11 @@ with mlir_mod_ctx() as ctx:
             flow(second, DMA, 1, joins[n // JOIN], DMA, n % JOIN)
             flow(hubs[0], DMA, 0, first, DMA, 1)
             flow(hubs[1], DMA, 0, second, DMA, 1)
-            for symbol, direction in (f"w{n}", OUT), (f"r{n}", IN):  # the allocation refers to a symbol of the same name
-                memref.global_(symbol, TypeAttr.get(MemRefType.get([1], IntegerType.get_signless(32))), sym_visibility="public")
-                shim_dma_allocation(symbol, direction, side, n // 2)
+            for symbol, direction in (f"w{n}", OUT), (f"r{n}", IN):
+                shim_dma_allocation(symbol, shim, direction, side)
 
             for k, t in enumerate((first, second)):
-                @core(t, "prompt.o", stack_size=0xA00)
+                @core(t, stack_size=0xA00)
                 def body():
                     run(*[data[name] for name in ORDER.format(k).split()], k)
 
