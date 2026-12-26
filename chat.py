@@ -1,5 +1,5 @@
-"""Ask LFM3-1.7B on the NPU engine. Every question starts from an empty context."""
-import argparse, sys, time
+"""Chat with LFM3-1.7B on the NPU engine."""
+import argparse, os, sys, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -8,13 +8,17 @@ import numpy as np
 from tokenizers import Tokenizer
 from lfm3 import Engine
 
-STOP = 124900
+STOP, THINK, END_THINK = 124900, 124901, 124902
+GRAY, NORMAL = ("\x1b[90m", "\x1b[0m") if sys.stdout.isatty() else ("", "")
+if GRAY:
+    os.system("")  # makes the Windows console accept the color codes
 
 
-def sample(logits, seen, rng, temperature, top_k=50, penalty=1.1):
+def sample(logits, seen, banned, rng, temperature, top_k=50, penalty=1.1):
     y = logits.copy()
     ids = np.fromiter(seen, int)
     y[ids] = np.where(y[ids] > 0, y[ids] / penalty, y[ids] * penalty)
+    y[banned] = -np.inf
     if temperature == 0:
         return int(y.argmax())
     top = np.argpartition(y, -top_k)[-top_k:]
@@ -22,28 +26,62 @@ def sample(logits, seen, rng, temperature, top_k=50, penalty=1.1):
     return int(rng.choice(top, p=p / p.sum()))
 
 
-def answer(engine, tok, question, args):
-    ids = tok.encode(f"<|startoftext|><|im_start|>user\n{question}<|im_end|>\n<|im_start|>assistant\n"
-                     + ("<think></think>" if args.no_think else "<think>"), add_special_tokens=False).ids
-    engine.reset()
-    start = time.perf_counter()
-    y = engine.prompt(ids)
-    ready, out, shown, rng = time.perf_counter(), [], "", np.random.default_rng(args.seed)
-    while len(out) < args.max_tokens and len(ids) + len(out) < args.context:
-        token = sample(y, {*ids, *out}, rng, args.temperature)
-        if token == STOP:
-            break
-        out.append(token)
-        text = tok.decode(out, skip_special_tokens=False)
-        if not text.endswith("\ufffd"):  # wait for the rest of a multi-token character
-            print(text[len(shown):], end="", flush=True)
-            shown = text
-        y = engine.step(token)
-    done = time.perf_counter()
-    print(f"\n[入力 {len(ids)} トークン {ready - start:.2f} 秒、生成 {len(out)} トークン {len(out) / (done - ready):.1f} tok/s]")
+class Chat:
+    def __init__(self, engine, tok, args):
+        self.engine, self.tok, self.args = engine, tok, args
+        self.rng = np.random.default_rng(args.seed)
+        self.turns = []  # the tokens of each question with its answer
+
+    def encode(self, text):
+        return self.tok.encode(text, add_special_tokens=False).ids
+
+    def ask(self, question):
+        args = self.args
+        start = self.encode("<|startoftext|>")
+        user = self.encode(f"<|im_start|>user\n{question}<|im_end|>\n<|im_start|>assistant\n")
+        think = [THINK, END_THINK] if args.no_think else [THINK]
+        room = args.context - min(args.max_tokens, args.context // 4) - len(start + user + think)
+        if room < 0:
+            print(f"[質問が長すぎます。{-room} トークン以上短くしてください]")
+            return
+        dropped = 0
+        while sum(map(len, self.turns)) > room:
+            del self.turns[0]
+            dropped += 1
+        ids = start + sum(self.turns, []) + user + think
+        if dropped:
+            print(f"[長くなったため、古いやり取りを {dropped} 件外しました]")
+
+        begin = time.perf_counter()
+        y = self.engine.read(ids)
+        ready, count, part, seen, thinking = time.perf_counter(), 0, [], set(ids), not args.no_think
+        shown = ""
+        print(GRAY if thinking else "", end="")
+        while count < args.max_tokens and len(ids) + count < args.context:
+            token = sample(y, seen, [THINK] if thinking else [THINK, END_THINK], self.rng, args.temperature)
+            if token == STOP:
+                break
+            count += 1
+            seen.add(token)
+            if token == END_THINK:
+                print(NORMAL, end="\n\n", flush=True)
+                part, shown, thinking = [], "", False
+            else:
+                part.append(token)
+                text = self.tok.decode(part, skip_special_tokens=False)
+                if not text.endswith("\ufffd"):  # wait for the rest of a multi-token character
+                    print(text[len(shown):], end="", flush=True)
+                    shown = text
+            y = self.engine.step(token)
+        done = time.perf_counter()
+        # Earlier answers stay in the context without their thoughts, as in the chat template of the model.
+        if not args.no_think:
+            part = [] if thinking else self.encode(self.tok.decode(part, skip_special_tokens=False).strip())
+        self.turns.append(user + [THINK, END_THINK] + part + self.encode("<|im_end|>\n"))
+        print(f"{NORMAL}\n[入力 {len(ids)} トークン（{self.engine.reused} トークンは前回の続き）、{ready - begin:.2f} 秒。生成 {count} トークン、{count / (done - ready):.1f} tok/s]")
 
 
-if __name__ == "__main__":
+def main():
     p = argparse.ArgumentParser()
     p.add_argument("question", nargs="*")
     p.add_argument("--no-think", action="store_true")
@@ -53,10 +91,22 @@ if __name__ == "__main__":
     p.add_argument("--seed", type=int, default=1234)
     args = p.parse_args()
     engine = Engine(context=args.context)
-    tok = Tokenizer.from_file(str(ROOT / "local/tokenizer.json"))
+    chat = Chat(engine, Tokenizer.from_file(str(ROOT / "local/tokenizer.json")), args)
     if args.question:
-        answer(engine, tok, " ".join(args.question), args)
+        chat.ask(" ".join(args.question))
     else:
-        while question := input("\n> ").strip():
-            answer(engine, tok, question, args)
+        print("空行で終了、/new で新しい会話を始めます。")
+        while True:
+            print("\n> ", end="", flush=True)
+            question = sys.stdin.readline().strip()
+            if not question:
+                break
+            if question == "/new":
+                chat.turns = []
+            else:
+                chat.ask(question)
     engine.close()
+
+
+if __name__ == "__main__":
+    main()

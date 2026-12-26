@@ -48,13 +48,16 @@ struct Tensor {
 class Gguf {
  public:
   explicit Gguf(const std::string& path) {
-    file_ = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    require(file_ != INVALID_HANDLE_VALUE, "cannot open " + path);
+    const HANDLE file = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    require(file != INVALID_HANDLE_VALUE, "cannot open " + path);
     LARGE_INTEGER size;
-    GetFileSizeEx(file_, &size);
+    GetFileSizeEx(file, &size);
     end_ = size.QuadPart;
-    map_ = CreateFileMappingA(file_, nullptr, PAGE_READONLY, 0, 0, nullptr);
-    base_ = map_ ? static_cast<const uint8_t*>(MapViewOfFile(map_, FILE_MAP_READ, 0, 0, 0)) : nullptr;
+    const HANDLE map = CreateFileMappingA(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (map) view_.reset(static_cast<const uint8_t*>(MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0)));
+    if (map) CloseHandle(map);  // the view keeps the file open
+    CloseHandle(file);
+    base_ = view_.get();
     require(base_ != nullptr, "cannot map " + path);
     require(get<uint32_t>() == 0x46554747 && get<uint32_t>() == 3, "not a GGUF v3 file");
     const auto tensors = get<uint64_t>(), pairs = get<uint64_t>();
@@ -74,22 +77,20 @@ class Gguf {
     }
     const uint64_t start = (at_ + 31) / 32 * 32;
     for (auto& [t, offset] : offsets) {
-      require(start + offset < end_, "truncated GGUF");
+      require(start < end_ && offset < end_ - start, "truncated GGUF");
       t->data = base_ + start + offset;
     }
-  }
-  ~Gguf() {
-    if (base_) UnmapViewOfFile(base_);
-    if (map_) CloseHandle(map_);
-    if (file_ != INVALID_HANDLE_VALUE) CloseHandle(file_);
   }
   const Tensor& at(const std::string& name, uint32_t type, std::vector<uint64_t> shape) const {
     const auto it = tensors_.find(name);
     require(it != tensors_.end(), "missing tensor " + name);
-    require(it->second.type == type && it->second.shape == shape, "unexpected type or shape: " + name);
-    return it->second;
+    const Tensor& t = it->second;
+    require(t.type == type && t.shape == shape, "unexpected type or shape: " + name);
+    uint64_t bytes = type == 0 ? 4 : type == 2 ? 18 : 210;  // of a value, of 32 values or of 256 values
+    for (auto d : shape) bytes *= d;
+    require(bytes / (type == 0 ? 1 : type == 2 ? 32 : 256) <= uint64_t(base_ + end_ - t.data), "truncated GGUF: " + name);
+    return t;
   }
-  const Tensor& any(const std::string& name) const { return tensors_.at(name); }
   std::vector<float> floats(const std::string& name, std::vector<uint64_t> shape) const {
     const auto& t = at(name, 0, shape);
     size_t n = 1;
@@ -126,7 +127,10 @@ class Gguf {
       at_ += width[type];
     }
   }
-  HANDLE file_ = INVALID_HANDLE_VALUE, map_ = nullptr;
+  struct Unmap {
+    void operator()(const uint8_t* p) const { UnmapViewOfFile(p); }
+  };
+  std::unique_ptr<const uint8_t, Unmap> view_;
   const uint8_t* base_ = nullptr;
   uint64_t at_ = 0, end_ = 0;
   std::unordered_map<std::string, Tensor> tensors_;
@@ -358,16 +362,25 @@ class Model {
     reset();
   }
 
-  void reset() {
-    position_ = 0;
-    for (auto& run : runs_)
-      for (auto& part : run.parts)
-        if (part.stage.op == kShortConv)
-          for (int c = 0; c < kCores; c++) {
-            std::memset(run.chunk(c, part.tail_chunk) + kTailState, 0, kConv * 128 * 4);
-            set_slot(run, part, c, 0);
-            sync(run, c, part.tail_chunk, kTailState + kConv * 128 * 4);
-          }
+  void reset() { restore(0, std::vector<float>(kSavedFloats).data()); }
+
+  // The convolution states at the current position. The keys and values of earlier positions stay where they are,
+  // so restore() needs nothing else to go back to this position.
+  void save(float* out) {
+    rings([&](Run& run, const Part& part, int c) {
+      std::memcpy(out, run.chunk(c, part.tail_chunk) + kTailState, kRingFloats * 4);
+      out += kRingFloats;
+    });
+  }
+  void restore(int position, const float* in) {
+    require(position >= 0 && position <= position_, "can only go back");
+    position_ = position;
+    rings([&](Run& run, const Part& part, int c) {
+      std::memcpy(run.chunk(c, part.tail_chunk) + kTailState, in, kRingFloats * 4);
+      in += kRingFloats;
+      set_slot(run, part, c, position % kConv);
+      sync(run, c, part.tail_chunk, kTailState + kRingFloats * 4);
+    });
   }
 
   void step(int token, float* logits) {
@@ -411,8 +424,16 @@ class Model {
   }
 
   double times[3] = {}, test_error[kTests] = {};
+  // Each core keeps the states of the last 7 tokens for its 128 rows of each of the 13 convolution layers.
+  static constexpr int kRingFloats = kConv * 128, kSavedFloats = 13 * kCores * kRingFloats;
 
  private:
+  template <class F> void rings(F f) {
+    for (auto& run : runs_)
+      for (auto& part : run.parts)
+        if (part.stage.op == kShortConv)
+          for (int c = 0; c < kCores; c++) f(run, part, c);
+  }
   void load(int l) {
     Layer& layer = layers_[l];
     const std::string p = "blk." + std::to_string(l) + ".";
@@ -795,7 +816,7 @@ class Model {
       for (int t = std::max(0, count - (kConv - 1)); t < count; t++)
         for (int e = 0; e < 16; e++) std::memcpy(ring + (position_ + t) % kConv * 128 + e * 8, result(groups, shape, c, group + e / 4, t) + unit(t, e % 4), 32);
       set_slot(run, part, c, (position_ + count) % kConv);
-      sync(run, c, part.tail_chunk, kTailState + kConv * 128 * 4);
+      sync(run, c, part.tail_chunk, kTailState + kRingFloats * 4);
     }
   }
 
@@ -1068,6 +1089,11 @@ API void* lfm3_open(const char* model, const char* kernels, int context, int thr
 }
 API void lfm3_close(void* m) { delete static_cast<Model*>(m); }
 API void lfm3_reset(void* m) { static_cast<Model*>(m)->reset(); }
+API int lfm3_saved_floats() { return Model::kSavedFloats; }
+API void lfm3_save(void* m, float* states) { static_cast<Model*>(m)->save(states); }
+API int lfm3_restore(void* m, int position, const float* states) {
+  return guard([&] { static_cast<Model*>(m)->restore(position, states); return 0; }, -1);
+}
 API int lfm3_step(void* m, int token, float* logits) {
   return guard([&] { static_cast<Model*>(m)->step(token, logits); return 0; }, -1);
 }

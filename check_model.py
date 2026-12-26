@@ -1,6 +1,6 @@
 """Compare the NPU engine with the official transformers layers (float32, same Q4_0 weights) at every position.
 
-The prompts are read once token by token and once in batches."""
+The prompts are read once token by token and once in batches. The batches start with a detour from which the engine goes back."""
 import gc, json, sys, time
 from pathlib import Path
 
@@ -42,7 +42,9 @@ def run_engine():
                     break
                 ids.append(tops[-1])
         engine.reset()
-        batch = [engine.prompt(ids[:prompt]).copy()] + [engine.step(i).copy() for i in ids[prompt:]]
+        engine.read(ids[:prompt // 2])
+        engine.prompt(ids[prompt // 3:prompt // 2])
+        batch = [engine.read(ids[:prompt]).copy()] + [engine.step(i).copy() for i in ids[prompt:]]
         runs[name] = (prompt, ids, tops, kept, batch)
         print(name, prompt, len(ids) - prompt, repr(tok.decode(ids[prompt:], skip_special_tokens=False))[:160], flush=True)
     engine.close()
