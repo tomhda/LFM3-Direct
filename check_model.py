@@ -1,0 +1,127 @@
+"""Compare the NPU engine with the official transformers layers (float32, same Q4_0 weights) at every position.
+
+The prompts are read once token by token and once in batches."""
+import gc, json, sys, time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+sys.path[:0] = [str(ROOT / "local"), str(ROOT / "engine")]
+import gguf
+import numpy as np
+import torch
+from tokenizers import Tokenizer
+from transformers.models.lfm3 import modeling_lfm3 as hf
+from transformers.models.lfm3.configuration_lfm3 import Lfm3Config
+from lfm3 import Engine
+
+STOP, EVERY = 124900, 8
+tok = Tokenizer.from_file(str(ROOT / "local/tokenizer.json"))
+chat = lambda s: f"<|startoftext|><|im_start|>user\n{s}<|im_end|>\n<|im_start|>assistant\n"
+table = "\n".join(f"品番{i:03d}: 在庫{(i * 37) % 91}個、単価{(i * 113) % 900 + 100}円" for i in range(1, 31))
+prompts = {
+    "ja": (chat("雨の日に傘を忘れた友人へ送る、短い文章を書いてください。"), 64),
+    "en": (chat("Explain why the sky is blue in two sentences."), 64),
+    "code": (chat("Write a Python function that returns the n-th Fibonacci number."), 64),
+    "long": (chat(f"次の表から品番017の在庫数を答えてください。\n{table}"), 40),
+}
+
+
+def run_engine():
+    engine, runs = Engine(context=2048), {}
+    for name, (text, count) in prompts.items():
+        engine.reset()
+        ids, tops, kept = tok.encode(text, add_special_tokens=False).ids, [], {}
+        prompt = len(ids)
+        while True:
+            y = engine.step(ids[len(tops)])
+            if len(tops) % EVERY == 0:
+                kept[len(tops)] = y.copy()
+            tops.append(int(y.argmax()))
+            if len(tops) == len(ids):
+                if tops[-1] == STOP or len(ids) == prompt + count:
+                    break
+                ids.append(tops[-1])
+        engine.reset()
+        batch = [engine.prompt(ids[:prompt]).copy()] + [engine.step(i).copy() for i in ids[prompt:]]
+        runs[name] = (prompt, ids, tops, kept, batch)
+        print(name, prompt, len(ids) - prompt, repr(tok.decode(ids[prompt:], skip_special_tokens=False))[:160], flush=True)
+    engine.close()
+    return runs
+
+
+@torch.inference_mode()
+def compare(runs):
+    file = gguf.GGUFReader(ROOT / "local/model.gguf")
+    tensors = {t.name: t for t in file.tensors}
+    get = lambda n: torch.from_numpy(np.array(gguf.dequantize(tensors[n].data, tensors[n].tensor_type), np.float32))
+    kinds = ["conv" if l < 2 or l % 2 else "sliding_attention" if l % 4 == 0 else "full_attention" for l in range(24)]
+    cfg = Lfm3Config(vocab_size=128000, hidden_size=2048, intermediate_size=7680, num_hidden_layers=24, num_attention_heads=16,
+                     num_key_value_heads=4, head_dim=128, conv_L_cache=7, layer_types=kinds, sliding_window=256, norm_eps=1e-5,
+                     rope_parameters={"full_attention": {"rope_type": "proportional", "partial_rotary_factor": 0.5, "rope_theta": 1e6},
+                                      "sliding_attention": {"rope_type": "default", "rope_theta": 1e4}})
+    cfg._attn_implementation = "eager"
+    table = get("token_embd.weight")
+    rotary = hf.Lfm3RotaryEmbedding(cfg)
+    states, extra = {}, {}
+    for name, (_, ids, *_) in runs.items():
+        h, n = table[ids][None], len(ids)
+        where = torch.arange(n)[None]
+        far = torch.arange(n)[:, None] - torch.arange(n)[None]
+        mask = {k: torch.zeros(n, n).masked_fill((far < 0) | (far >= w), -torch.inf)[None, None] for k, w in (("full_attention", n), ("sliding_attention", 256))}
+        states[name] = h
+        extra[name] = {k: dict(attention_mask=mask.get(k), position_embeddings=rotary(h, where, k) if k in mask else None) for k in ("conv", *mask)}
+    for l, kind in enumerate(kinds):
+        p = f"blk.{l}."
+        w = {"operator_norm": "attn_norm", "post_operator_norm": "post_attention_norm", "ffn_norm": "ffn_norm", "post_ffn_norm": "post_ffw_norm",
+             "feed_forward.w1": "ffn_gate", "feed_forward.w3": "ffn_up", "feed_forward.w2": "ffn_down"}
+        w |= ({"conv.conv": "shortconv.conv", "conv.in_proj": "shortconv.in_proj", "conv.out_proj": "shortconv.out_proj"} if kind == "conv" else
+              {"self_attn.q_norm": "attn_q_norm", "self_attn.k_norm": "attn_k_norm", "self_attn.o_proj": "attn_output", "self_attn.g_proj": "attn_gate",
+               **{f"self_attn.{c}_proj": f"attn_{c}" for c in "qkv"}})
+        with torch.device("meta"):
+            layer = hf.Lfm3DecoderLayer(cfg, l)
+        sd = {f"{a}.weight": get(f"{p}{b}.weight") for a, b in w.items()}
+        if kind == "conv":
+            sd["conv.conv.weight"] = sd["conv.conv.weight"][:, None]
+        layer.load_state_dict(sd, assign=True)  # strict: every weight of the official layer must be filled
+        layer.eval()
+        for name in states:
+            states[name] = layer(states[name], **extra[name][kind])
+        del layer, sd
+        gc.collect()
+    norm = hf.Lfm3RMSNorm(2048, 1e-5)
+    norm.weight = torch.nn.Parameter(get("output_norm.weight"))
+    report = {}
+    for name, (prompt, ids, tops, kept, batch) in runs.items():
+        h = norm(states[name][0])
+        same, missed, errors, batch_missed, batch_errors = 0, [], [], [], []
+        for i in range(0, len(ids), 64):
+            y = h[i:i + 64] @ table.T
+            best = y.topk(2)
+            for j in range(len(y)):
+                at = i + j
+                if int(best.indices[j, 0]) == tops[at]:
+                    same += 1
+                else:
+                    missed.append((at, round(float(best.values[j, 0] - y[j, tops[at]]), 4)))
+                d = y[j].numpy()
+                if at in kept:
+                    errors.append(float(np.linalg.norm(kept[at] - d) / np.linalg.norm(d)))
+                if at >= prompt - 1:
+                    b = batch[at - prompt + 1]
+                    batch_errors.append(float(np.linalg.norm(b - d) / np.linalg.norm(d)))
+                    if b.argmax() != d.argmax():
+                        batch_missed.append((at, round(float(d.max() - d[b.argmax()]), 4)))
+        report[name] = dict(prompt=prompt, positions=len(ids), same=same, missed=missed, logits_l2=[float(np.median(errors)), max(errors)],
+                            batch=dict(positions=len(batch), same=len(batch) - len(batch_missed), missed=batch_missed,
+                                       logits_l2=[float(np.median(batch_errors)), max(batch_errors)]))
+        print(name, json.dumps(report[name]), flush=True)
+    return report
+
+
+if __name__ == "__main__":
+    t = time.time()
+    runs = run_engine()
+    print("engine", round(time.time() - t, 1), "s", flush=True)
+    report = compare(runs)
+    print("reference", round(time.time() - t, 1), "s")
+    (ROOT / "build/check_model.json").write_text(json.dumps(report, indent=1))

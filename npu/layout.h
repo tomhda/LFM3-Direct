@@ -1,0 +1,72 @@
+// Data layout shared by the NPU cores and the host.
+#pragma once
+#include <stdint.h>
+
+// Every core receives one stream of 9,216-byte chunks:
+//   init (stage, residual), init (x), then for each stage its weights and, if it has one, a tail chunk.
+constexpr int kCores = 16, kChunkBytes = 9216;
+
+// One stage: optional streamed rounds, then a plain matrix product, then the tail.
+struct Stage {
+  int32_t op;           // what the tail computes
+  int32_t rounds;       // streamed part: every round sends one block of 32 rows per core
+  int32_t sub;          // products per round
+  int32_t round_chunks; // chunks per product
+  int32_t groups;       // plain part: products of 32 rows
+  int32_t group_chunks;
+  int32_t before;       // tail: 1 if the squared sums are exchanged first
+  int32_t blocks;       // tail: blocks of 32 values sent per core
+  int32_t six;          // streamed part uses 6-bit weights
+  int32_t gate;         // streamed part returns silu(a) * b as the next x
+  int32_t wide;         // plain part reads x from the 7,680 buffer
+  int32_t tail;         // 1 if a tail chunk follows; a stage without one is the last of its run
+  int32_t stages;       // init only
+  int32_t pad[3];
+};
+enum { kNothing, kResidual, kShortConv };
+
+constexpr int kInitBody = 1024;                             // init chunk 0: residual; init chunk 1 starts with x
+constexpr int kTailSlot = 64;                               // tail: ring slot of this stage
+constexpr int kTailPost = 128, kTailNorm = 1024;            // residual: 128 post norm weights, 2,048 norm weights
+constexpr int kTailConv = 1024, kTailState = 1024 + 3584;   // convolution: [7][128] weights, [7][128] states
+
+// x buffers. Sums are -136 * sum(32 inputs), or -160 * sum(16 inputs) for 6-bit weights.
+constexpr int kNarrowSix = 256, kNarrowX = 768, kNarrowBytes = 768 + 4096;   // sums[64], sums6[128], x[2048]
+constexpr int kWideX = 1024, kWideBytes = 1024 + 15360;                      // sums[240], x[7680]
+
+// One block travels to every core and to the host. 16 of them form one round, in core order.
+struct Block {
+  float sum;       // sum for the next x, or a squared sum
+  float pad[15];
+  float wide[32];  // float32 results
+  uint16_t x[32];  // bfloat16 results
+};
+constexpr int kRoundBytes = kCores * sizeof(Block);
+static_assert(sizeof(Stage) == 64 && sizeof(Block) == 256);
+
+// Prompt processing (prompt.cc): 32 tokens at once. The two cores of a pair share the weights and take 16 tokens each.
+// Every core keeps the values of its own rows only. A group is 32 rows of 16 tokens: [4][8 rows][2][8 tokens] in units of [8 tokens][8 rows].
+constexpr int kTokens = 32, kCoreTokens = 16, kUnitFloats = 64;
+constexpr int kGroupFloats = 8 * kUnitFloats, kGroupBytes = kGroupFloats * 4;
+constexpr int kPartBytes = 16 * 72;          // a group as the sum of two bfp16 numbers: [2][8 tokens][4][8 rows][2]
+constexpr int kPieceBytes = 4608;            // the stream of a pair consists of pieces
+
+// 32 rows x 256 columns of a product. The 4-bit values are signed; a value has 8 rows and 8 columns.
+struct Piece {
+  uint16_t scale[4][8][8];                   // [8 rows][block of 32 columns][row], bfloat16
+  uint8_t value[4][8][4][32];                // [8 rows][block of 32 columns][8 columns][8 rows of 8 values]
+};
+// A run starts with 8 pieces: the residual and x (float32), 4 groups for each core. The first one holds the list of the steps.
+constexpr int kInitPieces = 8, kInitGroups = 512;  // offset of the two groups in a piece
+struct Steps {
+  int32_t count, op[15];
+};
+enum { kStepConvolution, kStepOutput, kStepFeedForward, kStepAttention };
+// Pieces after the products of a step
+struct ConvolutionTail {                     // one for 32 of the 128 rows of a pair
+  float weight[7][32], state[6][32];         // state: the last 6 tokens before the batch, the oldest first
+};
+struct ResidualTail {
+  float post[4][32], norm[4][32];            // the norm of the products, and the next one
+};
+static_assert(sizeof(Piece) == kPieceBytes && sizeof(Steps) == 64);
