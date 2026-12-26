@@ -1,5 +1,5 @@
 """Chat with LFM3-1.7B on the NPU engine."""
-import argparse, ctypes, os, sys, time
+import argparse, ctypes, os, signal, sys, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -44,12 +44,14 @@ class Chat:
         start = self.encode("<|startoftext|>")
         user = self.encode(f"<|im_start|>user\n{question}<|im_end|>\n<|im_start|>assistant\n")
         think = [THINK, END_THINK] if args.no_think else [THINK]
-        room = args.context - min(args.max_tokens, args.context // 4) - len(start + user + think)
+        free = args.context - len(start + user + think)
+        reserve = lambda part: min(args.max_tokens or args.context, args.context // part)  # tokens to keep for the answer
+        room = free - reserve(4)
         if room < 0:
             say(f"[The question is too long. Shorten it by at least {-room} tokens]", f"[質問が長すぎます。{-room} トークン以上短くしてください]")
             return
-        dropped = 0
-        while sum(map(len, self.turns)) > room:
+        dropped, room = 0, free - reserve(4 if args.no_think else 2)
+        while self.turns and sum(map(len, self.turns)) > room:
             del self.turns[0]
             dropped += 1
         ids = start + sum(self.turns, []) + user + think
@@ -60,10 +62,14 @@ class Chat:
         y = self.engine.read(ids)
         ready, count, part, seen, thinking = time.perf_counter(), 0, [], set(ids), not args.no_think
         shown = ""
+        limit = min(args.max_tokens or args.context, args.context - len(ids))
+        stopped, ended = [], False
+        previous = signal.signal(signal.SIGINT, lambda *_: stopped.append(True))  # Ctrl+C ends the answer, not the program
         print(GRAY if thinking else "", end="")
-        while count < args.max_tokens and len(ids) + count < args.context:
+        while count < limit and not stopped:
             token = sample(y, seen, [THINK] if thinking else [THINK, END_THINK], self.rng, args.temperature)
             if token == STOP:
+                ended = True
                 break
             count += 1
             seen.add(token)
@@ -78,11 +84,16 @@ class Chat:
                     shown = text
             y = self.engine.step(token)
         done = time.perf_counter()
+        signal.signal(signal.SIGINT, previous)
         # Earlier answers stay in the context without their thoughts, as in the chat template of the model.
         if not args.no_think:
             part = [] if thinking else self.encode(self.tok.decode(part, skip_special_tokens=False).strip())
         self.turns.append(user + [THINK, END_THINK] + part + self.encode("<|im_end|>\n"))
         print(NORMAL)
+        if stopped:
+            say("[Stopped]", "[停止しました]")
+        elif not ended:
+            say(f"[The answer reached the limit of {limit} tokens]", f"[上限の {limit} トークンに達したため、途中で終わりました]")
         speed = count / (done - ready)
         say(f"[prompt: {len(ids)} tokens ({self.engine.reused} already in the context), {ready - begin:.2f} s; answer: {count} tokens, {speed:.1f} tok/s]",
             f"[入力 {len(ids)} トークン（{self.engine.reused} トークンは前回の続き）、{ready - begin:.2f} 秒。生成 {count} トークン、{speed:.1f} tok/s]")
@@ -92,12 +103,12 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("question", nargs="*")
     p.add_argument("--no-think", action="store_true")
-    p.add_argument("--max-tokens", type=int, default=1024)
+    p.add_argument("--max-tokens", type=int, help="default: until the context is full")
     p.add_argument("--context", type=int, default=4096)
     p.add_argument("--temperature", type=float, default=0.1)
     p.add_argument("--seed", type=int, default=1234)
     args = p.parse_args()
-    for name, script in ("local/model.gguf", "download.py"), ("local/tokenizer.json", "download.py"), ("build/engine.dll", "build.py"):
+    for name, script in ("local/model.gguf", "download.py"), ("local/tokenizer.json", "download.py"), ("build/engine.dll", "download.py"):
         if not (ROOT / name).is_file():
             raise SystemExit(f"{name} is missing: python {script}")
     engine = Engine(context=args.context)
@@ -105,10 +116,13 @@ def main():
     if args.question:
         chat.ask(" ".join(args.question))
     else:
-        say("An empty line ends the program, /new starts a new conversation.", "空行で終了、/new で新しい会話を始めます。")
+        say("An empty line ends the program, /new starts a new conversation, Ctrl+C stops an answer.", "空行で終了、/new で新しい会話、Ctrl+C で回答を止めます。")
         while True:
             print("\n> ", end="", flush=True)
-            question = sys.stdin.readline().strip()
+            try:
+                question = sys.stdin.readline().strip()
+            except KeyboardInterrupt:
+                break
             if not question:
                 break
             if question == "/new":

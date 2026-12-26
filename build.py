@@ -1,7 +1,9 @@
 """Build the NPU kernels, their instruction streams and engine.dll into build/.
 
-Usage: python build.py [npu] [engine]"""
+Usage: python build.py [npu] [engine] [archive]
+archive: the zip file with the built files for a release"""
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 from importlib.util import find_spec
 import os
 from pathlib import Path
@@ -10,7 +12,7 @@ import subprocess
 import sys
 import zipfile
 
-from download import LOCAL, fetch
+from download import ARCHIVE, LOCAL, RELEASE, fetch
 
 ROOT = Path(__file__).resolve().parent
 OUT, WORK, XRT = ROOT / "build", ROOT / "build/npu", LOCAL / "xrt_sdk/xrt"
@@ -49,6 +51,8 @@ def xrt():
 def npu():
     if not find_spec("mlir_aie") or not find_spec("aie"):
         raise SystemExit("mlir-aie is missing: pip install -r requirements-build.txt")
+    if not str(WORK).isascii() or " " in str(WORK):
+        raise SystemExit(f"The linker of the NPU kernels needs a folder without spaces and with ASCII characters only: {ROOT}")
     mlir_aie = Path(find_spec("mlir_aie").submodule_search_locations[0])
     peano = mlir_aie.parent / "llvm-aie"
     WORK.mkdir(parents=True, exist_ok=True)
@@ -92,10 +96,23 @@ def engine():
         XRT / "lib/xrt_coreutil.lib", f"/Fo{OUT}\\", f"/Fe{OUT / 'engine.dll'}", env=env)
 
 
+def built():
+    return sorted(p for p in OUT.iterdir() if p.suffix in (".xclbin", ".bin", ".dll"))
+
+
+def archive():
+    with zipfile.ZipFile(OUT / ARCHIVE, "w", zipfile.ZIP_DEFLATED) as z:
+        for path in [*built(), ROOT / "LICENSE", ROOT / "NOTICE"]:
+            z.write(path, path.name)
+        z.write(XRT / "license/LICENSE", "LICENSE-XRT")
+    print(ARCHIVE, hashlib.sha256((OUT / ARCHIVE).read_bytes()).hexdigest())
+
+
 if __name__ == "__main__":
     parts = sys.argv[1:] or ["npu", "engine"]
     OUT.mkdir(exist_ok=True)
     xrt()
     for part in parts:
-        {"npu": npu, "engine": engine}[part]()
-    print("built:", *sorted(p.name for p in OUT.iterdir() if p.suffix in (".xclbin", ".bin", ".dll")))
+        {"npu": npu, "engine": engine, "archive": archive}[part]()
+    RELEASE.unlink(missing_ok=True)  # download.py keeps files that were built here
+    print("built:", *(p.name for p in built()))

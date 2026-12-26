@@ -1,16 +1,21 @@
-"""Download the weights and the tokenizer of LFM3-1.7B into local/ (1.1 GB)."""
+"""Download the weights and the tokenizer of LFM3-1.7B into local/ (1.1 GB), and the prebuilt files of this version into build/."""
 import hashlib
 from pathlib import Path
 import sys
 import urllib.request
+import zipfile
 
-LOCAL = Path(__file__).resolve().parent / "local"
+ROOT = Path(__file__).resolve().parent
+LOCAL, BUILD = ROOT / "local", ROOT / "build"
 FILES = {
     "model.gguf": ("https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/cd0c74c575b5c416f3011b5b4c298077f26ca8c2/LFM3-1.7B-QAD-Q4_0.gguf",
                    "43a7d09a0e9cba91b63eb7052488b9564569bddfd65754d2e426465e572a7452"),
     "tokenizer.json": ("https://huggingface.co/LiquidAI/LFM3-1.7B/resolve/f72dfe953f534820b0cbbbff63b003fd2d43ced5/tokenizer.json",
                        "7e226e34bface23ccf6e495d157bf77186c1c30a7659880e1a8994db528c3701"),
 }
+VERSION, ARCHIVE = "v0.1.0", "lfm3-direct-win-x64.zip"
+PREBUILT = (f"https://github.com/tomhda/lfm3-direct/releases/download/{VERSION}/{ARCHIVE}", "cf5ae49ce318150084d5f6fe498a051774d6d774fdad009a6aff278423022fa4")
+RELEASE = BUILD / "release.txt"  # the version of the prebuilt files in build/
 
 
 def fetch(name, url, sha256):
@@ -36,6 +41,18 @@ def fetch(name, url, sha256):
     return path
 
 
+def prebuilt():
+    """The NPU kernels and engine.dll, unless build.py has built them here."""
+    if (BUILD / "engine.dll").is_file() and (not RELEASE.is_file() or RELEASE.read_text() == VERSION):
+        return
+    archive = fetch(ARCHIVE, *PREBUILT)
+    with zipfile.ZipFile(archive) as z:
+        z.extractall(BUILD)
+    archive.unlink()
+    RELEASE.write_text(VERSION)
+
+
 if __name__ == "__main__":
     for name, source in FILES.items():
         fetch(name, *source)
+    prebuilt()

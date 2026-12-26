@@ -64,13 +64,14 @@ When it loads a model, the engine compares every stage of the first NPU run and 
 
 ## Accuracy
 
-[`check_model.py`](../check_model.py) compares the logits with the LFM3 layers of transformers, computed in float32 with the weights of the same GGUF file. It uses four prompts of 19 to 442 tokens and 232 tokens generated greedily after them.
+[`check_model.py`](../check_model.py) compares the logits with the LFM3 layers of transformers, computed in float32 with the weights of the same GGUF file. It uses four prompts of 19 to 442 tokens with 232 tokens generated greedily after them, and a context of 4,000 tokens with 40 generated tokens.
 
 | Processing | Positions | Same argmax | Relative L2 error of the logits, median per prompt |
 |---|---|---:|---:|
 | Decode only | 232 generated tokens | 232 / 232 | |
 | Decode only | All 744 positions | 734 / 744 | 0.0022–0.0038 (every 8th position) |
 | Prefill, then decode | 236 positions from the end of the prompts | 236 / 236 | 0.0024–0.0028 |
+| Prefill | Every 100th position up to 4,000, and 40 generated tokens | 80 / 80 | 0.0041 |
 
 The prefill test first processes other tokens and returns to a saved state, which covers context reuse. All 10 differences are in the 442-token prompt. In that prompt, rounding only the inputs of matrix products to bfloat16 in transformers changes the argmax at 7 positions, with a median relative L2 error of 0.0039.
 
@@ -78,20 +79,53 @@ The prefill test first processes other tokens and returns to a saved state, whic
 
 Measured on a Ryzen AI 7 PRO 350 with 32 GB of memory, Windows 11, NPU driver 32.0.20102.4480 and NPU power mode Performance.
 
-### Comparison with FastFlowLM
+### Comparison
 
-Medians of 6 runs, with the range in parentheses. The two engines ran alternately with the same prompts, greedy decoding, 128 generated tokens, reasoning disabled and a context length of 4,096. Each run started a new process and processed a short prompt first.
+Medians of 4 rounds. The rounds with 3,500 tokens compare lfm3-direct and FastFlowLM. In every round the four engines ran one after another in rotated order with the same prompts, greedy decoding, 128 generated tokens, reasoning disabled and a context length of 4,096. Each run started a new process and processed a short prompt first. The ranges are in parentheses.
 
-| Prompt tokens | Metric | lfm3-direct | FastFlowLM 1.0.17 |
-|---:|---|---:|---:|
-| 127 | Prefill (s) | 0.084 (0.079–0.085) | 0.832 (0.808–0.916) |
-| 435 | Prefill (s) | 0.256 (0.243–0.370) | 0.583 (0.575–0.595) |
-| 1,037 | Prefill (s) | 0.622 (0.605–0.643) | 0.905 (0.889–1.241) |
-| 127 | Decode (tok/s) | 57.3 (56.9–60.4) | 43.0 (41.7–44.3) |
-| 435 | Decode (tok/s) | 57.8 (55.2–59.8) | 42.5 (39.5–44.0) |
-| 1,037 | Decode (tok/s) | 55.0 (53.6–57.0) | 42.1 (40.3–43.2) |
+**Prefill (s)**
 
-FastFlowLM ran `lfm3:1.7b` through `flm serve` with `--prefix-slots 0`. Its values are `prefill_duration_ttft` and `decoding_speed_tps` from the API response. The values of lfm3-direct are the time of `Engine.read()` and the rate of `Engine.step()`. Windows execution speed throttling was disabled for both processes.
+| Prompt tokens | lfm3-direct (NPU) | FastFlowLM (NPU) | llama.cpp (CPU) | llama.cpp (GPU) |
+|---:|---:|---:|---:|---:|
+| 64 | 0.051 (0.051–0.061) | 0.494 (0.472–0.522) | 0.269 (0.241–0.296) | 0.172 (0.166–0.201) |
+| 128 | 0.080 (0.080–0.083) | 0.459 (0.451–0.464) | 0.517 (0.434–0.579) | 0.192 (0.189–0.209) |
+| 256 | 0.149 (0.145–0.152) | 0.458 (0.450–0.462) | 0.971 (0.783–1.059) | 0.366 (0.334–0.404) |
+| 512 | 0.286 (0.281–0.372) | 0.580 (0.572–0.587) | 1.919 (1.778–2.004) | 0.592 (0.532–0.598) |
+| 1,024 | 0.597 (0.587–0.692) | 0.800 (0.788–0.804) | 3.880 (3.239–4.061) | 1.171 (1.125–1.411) |
+| 2,048 | 1.458 (1.307–1.585) | 1.261 (1.232–1.273) | 7.906 (6.883–8.207) | 1.984 (1.825–2.001) |
+| 3,500 | 2.974 (2.939–3.017) | 2.328 (2.325–2.355) |  |  |
+
+**Decode (tok/s)**
+
+| Prompt tokens | lfm3-direct (NPU) | FastFlowLM (NPU) | llama.cpp (CPU) | llama.cpp (GPU) |
+|---:|---:|---:|---:|---:|
+| 64 | 60.2 (57.2–60.9) | 42.6 (41.5–43.6) | 37.5 (35.9–48.5) | 56.5 (51.6–60.3) |
+| 128 | 59.9 (55.5–60.5) | 43.0 (42.1–44.3) | 36.8 (35.3–46.2) | 48.1 (46.6–50.2) |
+| 256 | 60.0 (56.4–60.4) | 42.6 (41.6–43.9) | 35.8 (35.2–44.5) | 59.9 (52.7–60.6) |
+| 512 | 58.1 (52.1–59.3) | 42.4 (41.3–43.8) | 35.7 (34.7–41.6) | 55.1 (49.9–62.6) |
+| 1,024 | 56.3 (53.8–57.4) | 41.9 (40.7–42.7) | 34.6 (34.3–41.1) | 52.4 (49.3–55.9) |
+| 2,048 | 53.4 (49.9–53.9) | 40.6 (38.9–41.5) | 33.5 (33.0–38.0) | 49.1 (44.4–51.7) |
+| 3,500 | 46.6 (46.2–49.2) | 39.5 (39.2–41.0) |  |  |
+
+**CPU load (cores)**
+
+| Prompt tokens | lfm3-direct (NPU) | FastFlowLM (NPU) | llama.cpp (CPU) | llama.cpp (GPU) |
+|---:|---:|---:|---:|---:|
+| 64 | <0.1 | 0.9 | 4.5 | 0.5 |
+| 128 | 0.1 | 0.2 | 4.7 | 0.5 |
+| 256 | 0.1 | 0.2 | 5.0 | 1.1 |
+| 512 | 0.2 | 0.2 | 5.5 | 0.9 |
+| 1,024 | 0.3 | 0.3 | 6.1 | 1.2 |
+| 2,048 | 0.8 | 0.4 | 6.7 | 1.2 |
+| 3,500 | 1.0 | 0.3 |  |  |
+
+- **CPU load** is the CPU time of the process during prefill and decode, divided by the elapsed time.
+- **FastFlowLM** ran `lfm3:1.7b` through `flm serve` with `--prefix-slots 0`. The values are `prefill_duration_ttft` and `decoding_speed_tps` from the API response. It processes prompts below 128 tokens on the CPU.
+- **llama.cpp** b13721 ran the same GGUF file through `llama-server` with `cache_prompt` disabled. The values are `timings` from the API response. The CPU run used 4 threads for decode and 8 for prefill, the fastest of three settings. The GPU run used the Vulkan backend on the integrated Radeon 860M with all layers offloaded.
+- **lfm3-direct** values are the time of `Engine.read()` and the rate of `Engine.step()`.
+- Windows execution speed throttling was disabled for all processes. The Windows power plan was Balanced on AC power.
+
+The prefill time of lfm3-direct includes attention on the CPU, which grows with the square of the prompt length. With 2,048 tokens or more, FastFlowLM has the shorter prefill time.
 
 ### Decode by context length
 

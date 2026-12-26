@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <numeric>
@@ -37,6 +38,17 @@ double now() {
 void require(bool ok, const std::string& what) {
   if (!ok) throw std::runtime_error(what);
 }
+// Names of files are UTF-8. The functions of Windows and XRT that take a char* expect the code page of the system.
+std::filesystem::path file_path(const std::string& name) { return std::filesystem::path(reinterpret_cast<const char8_t*>(name.c_str())); }
+std::vector<char> read_file(const std::string& name) {
+  std::ifstream in(file_path(name), std::ios::binary | std::ios::ate);
+  require(in.good(), "cannot open " + name);
+  std::vector<char> data(static_cast<size_t>(in.tellg()));
+  in.seekg(0);
+  in.read(data.data(), data.size());
+  require(in.good(), "cannot read " + name);
+  return data;
+}
 
 // ---------------------------------------------------------------- GGUF
 struct Tensor {
@@ -48,12 +60,12 @@ struct Tensor {
 class Gguf {
  public:
   explicit Gguf(const std::string& path) {
-    const HANDLE file = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    const HANDLE file = CreateFileW(file_path(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
     require(file != INVALID_HANDLE_VALUE, "cannot open " + path);
     LARGE_INTEGER size;
     GetFileSizeEx(file, &size);
     end_ = size.QuadPart;
-    const HANDLE map = CreateFileMappingA(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    const HANDLE map = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
     if (map) view_.reset(static_cast<const uint8_t*>(MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0)));
     if (map) CloseHandle(map);  // the view keeps the file open
     CloseHandle(file);
@@ -250,7 +262,7 @@ void pack_piece(const Rows& rows, size_t first, int column, uint8_t* out) {
 enum { kFirst, kMiddle, kLast, kLastNoHead, kPromptFirst, kPromptMiddle, kPromptLast, kShapes };
 struct Shape {
   const char* name;
-  int stride, chunks, results;  // the same table is in npu/compile.sh. Prompts: pieces per pair of cores, groups per core
+  int stride, chunks, results;  // the same table is in build.py. Prompts: pieces per pair of cores, groups per core
 };
 constexpr Shape shapes[kShapes] = {{"first", 524, 524, 65}, {"middle", 475, 475, 61}, {"last", 2447, 2447, 304}, {"last_no_head", 2447, 447, 54},
                                    {"prompt_first", 1052, 1052, 19}, {"prompt_middle", 952, 952, 15}, {"prompt_last", 502, 502, 8}};
@@ -260,17 +272,15 @@ constexpr size_t result_bytes(int shape) { return size_t(shapes[shape].results) 
 class Npu {
  public:
   Npu(xrt::device& device, const std::string& dir, const char* name, int first, int last) : device_(device) {
-    xrt::xclbin bin(dir + "/" + name);
+    const xrt::xclbin bin(read_file(dir + "/" + name));
     context_ = xrt::hw_context(device_, device_.register_xclbin(bin));
     kernel_ = xrt::kernel(context_, bin.get_kernels().at(0).get_name());
     size_t bytes = 0;
     for (int i = first; i <= last; i++) {
-      std::ifstream in(dir + "/" + shapes[i].name + ".bin", std::ios::binary | std::ios::ate);
-      require(in.good(), std::string("missing instructions: ") + shapes[i].name);
-      words_[i] = static_cast<uint32_t>(in.tellg() / 4);
-      in.seekg(0);
-      code_[i] = xrt::bo(device_, words_[i] * 4, xrt::bo::flags::cacheable, kernel_.group_id(1));
-      in.read(code_[i].map<char*>(), words_[i] * 4);
+      const auto code = read_file(dir + "/" + shapes[i].name + ".bin");
+      words_[i] = static_cast<uint32_t>(code.size() / 4);
+      code_[i] = xrt::bo(device_, code.size(), xrt::bo::flags::cacheable, kernel_.group_id(1));
+      std::memcpy(code_[i].map<char*>(), code.data(), code.size());
       code_[i].sync(XCL_BO_SYNC_BO_TO_DEVICE);
       bytes = std::max(bytes, result_bytes(i));
     }
@@ -549,7 +559,7 @@ class Model {
       p.blocks_at = rounds + s.rounds + s.before;
       rounds = p.blocks_at + s.blocks;
     }
-    require(chunks == shape.chunks && rounds == shape.results, std::string("the stages do not match npu/compile.sh: ") + shape.name);
+    require(chunks == shape.chunks && rounds == shape.results, std::string("the stages do not match build.py: ") + shape.name);
     run.weights = npu_.buffer(size_t(kCores) * shape.stride * kChunkBytes);
     run.data = run.weights.map<uint8_t*>();
 #pragma omp parallel for schedule(static)
@@ -607,7 +617,7 @@ class Model {
       }
       at = next;
     }
-    require(at == shapes[run.shape].chunks, std::string("the steps do not match npu/compile.sh: ") + shapes[run.shape].name);
+    require(at == shapes[run.shape].chunks, std::string("the steps do not match build.py: ") + shapes[run.shape].name);
     run.weights.sync(XCL_BO_SYNC_BO_TO_DEVICE);
     run.run = prompt_npu_.prepare(run.shape, run.weights);
   }

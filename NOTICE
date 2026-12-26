@@ -1,0 +1,14 @@
+lfm3-direct is available under the MIT License (LICENSE).
+
+The archive with the prebuilt files also contains compiled code from:
+
+- AIE API, included in mlir-aie 1.5.0
+  Copyright (C) 2022 Xilinx, Inc. Copyright (C) 2022-2026 Advanced Micro Devices, Inc.
+  MIT License. https://github.com/Xilinx/aie_api
+- Peano (llvm-aie) runtime libraries and mlir-aie
+  Apache License v2.0 with LLVM Exceptions. https://github.com/Xilinx/llvm-aie, https://github.com/Xilinx/mlir-aie
+- XRT, headers of the C++ API
+  Copyright (C) 2020-2022 Xilinx, Inc. Copyright (C) 2022-2025 Advanced Micro Devices, Inc.
+  Apache License 2.0 (LICENSE-XRT). https://github.com/Xilinx/XRT
+
+The weights and the tokenizer of LFM3-1.7B are downloaded from Liquid AI. They are available under the LFM Open License v1.0.

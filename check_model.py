@@ -1,6 +1,7 @@
 """Compare the NPU engine with the official transformers layers (float32, same Q4_0 weights) at every position.
 
-The prompts are read once token by token and once in batches. The batches start with a detour from which the engine goes back."""
+The prompts are read once token by token and once in batches. The batches start with a detour from which the engine goes back.
+A context of 4,000 tokens is read 100 tokens at a time and compared after each part and for 40 generated tokens."""
 import gc, json, sys, time
 from pathlib import Path
 
@@ -14,7 +15,7 @@ from transformers.models.lfm3 import modeling_lfm3 as hf
 from transformers.models.lfm3.configuration_lfm3 import Lfm3Config
 from lfm3 import Engine
 
-STOP, EVERY = 124900, 8
+STOP, EVERY, CONTEXT, PART = 124900, 8, 4000, 100
 tok = Tokenizer.from_file(str(ROOT / "local/tokenizer.json"))
 chat = lambda s: f"<|startoftext|><|im_start|>user\n{s}<|im_end|>\n<|im_start|>assistant\n"
 table = "\n".join(f"品番{i:03d}: 在庫{(i * 37) % 91}個、単価{(i * 113) % 900 + 100}円" for i in range(1, 31))
@@ -27,7 +28,7 @@ prompts = {
 
 
 def run_engine():
-    engine, runs = Engine(context=2048), {}
+    engine, runs = Engine(context=4096), {}
     for name, (text, count) in prompts.items():
         engine.reset()
         ids, tops, kept = tok.encode(text, add_special_tokens=False).ids, [], {}
@@ -44,9 +45,16 @@ def run_engine():
         engine.reset()
         engine.read(ids[:prompt // 2])
         engine.prompt(ids[prompt // 3:prompt // 2])
-        batch = [engine.read(ids[:prompt]).copy()] + [engine.step(i).copy() for i in ids[prompt:]]
+        batch = {prompt - 1: engine.read(ids[:prompt]).copy()} | {prompt + n: engine.step(i).copy() for n, i in enumerate(ids[prompt:])}
         runs[name] = (prompt, ids, tops, kept, batch)
         print(name, prompt, len(ids) - prompt, repr(tok.decode(ids[prompt:], skip_special_tokens=False))[:160], flush=True)
+    source = (ROOT / "engine/engine.cpp").read_text(encoding="utf-8")
+    ids = tok.encode(chat(f"Explain this program.\n{source}"), add_special_tokens=False).ids[:CONTEXT]
+    batch = {n - 1: engine.read(ids[:n]).copy() for n in range(PART, CONTEXT + 1, PART)}
+    for _ in range(40):
+        ids.append(int(batch[len(ids) - 1].argmax()))
+        batch[len(ids) - 1] = engine.step(ids[-1]).copy()
+    runs["context"] = (CONTEXT, ids, [], {}, batch)
     engine.close()
     return runs
 
@@ -101,19 +109,20 @@ def compare(runs):
             best = y.topk(2)
             for j in range(len(y)):
                 at = i + j
-                if int(best.indices[j, 0]) == tops[at]:
+                if tops and int(best.indices[j, 0]) == tops[at]:
                     same += 1
-                else:
+                elif tops:
                     missed.append((at, round(float(best.values[j, 0] - y[j, tops[at]]), 4)))
                 d = y[j].numpy()
                 if at in kept:
                     errors.append(float(np.linalg.norm(kept[at] - d) / np.linalg.norm(d)))
-                if at >= prompt - 1:
-                    b = batch[at - prompt + 1]
+                if at in batch:
+                    b = batch[at]
                     batch_errors.append(float(np.linalg.norm(b - d) / np.linalg.norm(d)))
                     if b.argmax() != d.argmax():
                         batch_missed.append((at, round(float(d.max() - d[b.argmax()]), 4)))
-        report[name] = dict(prompt=prompt, positions=len(ids), same=same, missed=missed, logits_l2=[float(np.median(errors)), max(errors)],
+        single = dict(positions=len(ids), same=same, missed=missed, logits_l2=[float(np.median(errors)), max(errors)]) if tops else {}
+        report[name] = dict(prompt=prompt, **single,
                             batch=dict(positions=len(batch), same=len(batch) - len(batch_missed), missed=batch_missed,
                                        logits_l2=[float(np.median(batch_errors)), max(batch_errors)]))
         print(name, json.dumps(report[name]), flush=True)
