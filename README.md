@@ -1,4 +1,4 @@
-# lfm3-direct
+# LFM3-Direct
 
 LFM3-1.7B inference engine for the AMD Ryzen AI NPU (XDNA 2), built on its own NPU kernels.
 
@@ -10,7 +10,7 @@ LFM3-1.7B inference engine for the AMD Ryzen AI NPU (XDNA 2), built on its own N
 
 ## Performance
 
-| Metric | lfm3-direct<br>NPU | FastFlowLM 1.0.17<br>NPU | llama.cpp b13721<br>CPU | llama.cpp b13721<br>integrated GPU (Vulkan) |
+| Metric | LFM3-Direct<br>NPU | FastFlowLM 1.0.17<br>NPU | llama.cpp b13721<br>CPU | llama.cpp b13721<br>integrated GPU (Vulkan) |
 |---|---:|---:|---:|---:|
 | Prefill, 128 tokens (s) | **0.08** | 0.46 | 0.52 | 0.19 |
 | Prefill, 512 tokens (s) | **0.29** | 0.58 | 1.92 | 0.59 |
@@ -34,14 +34,14 @@ Medians of 4 runs with 128 generated tokens on a Ryzen AI 7 PRO 350 (Radeon 860M
 ## Setup
 
 ```powershell
-git clone https://github.com/tomhda/lfm3-direct.git
-cd lfm3-direct
+git clone https://github.com/tomhda/LFM3-Direct.git
+cd LFM3-Direct
 py -3.12 -m venv .venv
 .venv\Scripts\python -m pip install -r requirements.txt
 .venv\Scripts\python download.py
 ```
 
-`download.py` fetches the weights and the tokenizer (1.1 GB) and the prebuilt NPU kernels and `engine.dll` from the [releases](https://github.com/tomhda/lfm3-direct/releases). To compile them yourself, see [Build from source](#build-from-source).
+`download.py` fetches the weights and the tokenizer (1.1 GB) and the prebuilt NPU kernels and `engine.dll` from the [releases](https://github.com/tomhda/LFM3-Direct/releases). To compile them yourself, see [Build from source](#build-from-source).
 
 ## Usage
 

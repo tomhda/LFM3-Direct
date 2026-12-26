@@ -14,7 +14,7 @@ FILES = {
                        "7e226e34bface23ccf6e495d157bf77186c1c30a7659880e1a8994db528c3701"),
 }
 VERSION, ARCHIVE = "v0.1.0", "lfm3-direct-win-x64.zip"
-PREBUILT = (f"https://github.com/tomhda/lfm3-direct/releases/download/{VERSION}/{ARCHIVE}", "cf5ae49ce318150084d5f6fe498a051774d6d774fdad009a6aff278423022fa4")
+PREBUILT = (f"https://github.com/tomhda/LFM3-Direct/releases/download/{VERSION}/{ARCHIVE}", "cf5ae49ce318150084d5f6fe498a051774d6d774fdad009a6aff278423022fa4")
 RELEASE = BUILD / "release.txt"  # the version of the prebuilt files in build/
 
 

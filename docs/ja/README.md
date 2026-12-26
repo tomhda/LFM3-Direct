@@ -1,4 +1,4 @@
-# lfm3-direct
+# LFM3-Direct
 
 自作の NPU カーネルで LFM3-1.7B を実行する、AMD Ryzen AI NPU（XDNA 2）向けの推論エンジン。
 
@@ -10,7 +10,7 @@
 
 ## 性能
 
-| 指標 | lfm3-direct<br>NPU | FastFlowLM 1.0.17<br>NPU | llama.cpp b13721<br>CPU | llama.cpp b13721<br>内蔵 GPU（Vulkan） |
+| 指標 | LFM3-Direct<br>NPU | FastFlowLM 1.0.17<br>NPU | llama.cpp b13721<br>CPU | llama.cpp b13721<br>内蔵 GPU（Vulkan） |
 |---|---:|---:|---:|---:|
 | prefill、128 トークン（秒） | **0.08** | 0.46 | 0.52 | 0.19 |
 | prefill、512 トークン（秒） | **0.29** | 0.58 | 1.92 | 0.59 |
@@ -34,14 +34,14 @@ Ryzen AI 7 PRO 350（Radeon 860M）、NPU の電源モード Performance で、1
 ## セットアップ
 
 ```powershell
-git clone https://github.com/tomhda/lfm3-direct.git
-cd lfm3-direct
+git clone https://github.com/tomhda/LFM3-Direct.git
+cd LFM3-Direct
 py -3.12 -m venv .venv
 .venv\Scripts\python -m pip install -r requirements.txt
 .venv\Scripts\python download.py
 ```
 
-`download.py` は、重みとトークナイザー（1.1 GB）と、ビルド済みの NPU カーネルと `engine.dll`（[リリース](https://github.com/tomhda/lfm3-direct/releases)）を取得する。自分でコンパイルする手順は「[ソースからのビルド](#ソースからのビルド)」にある。
+`download.py` は、重みとトークナイザー（1.1 GB）と、ビルド済みの NPU カーネルと `engine.dll`（[リリース](https://github.com/tomhda/LFM3-Direct/releases)）を取得する。自分でコンパイルする手順は「[ソースからのビルド](#ソースからのビルド)」にある。
 
 ## 使い方
 

@@ -1,4 +1,4 @@
-# How lfm3-direct works
+# How LFM3-Direct works
 
 [Usage](../README.md) · [日本語](ja/how-it-works.md)
 
@@ -81,11 +81,11 @@ Measured on a Ryzen AI 7 PRO 350 with 32 GB of memory, Windows 11, NPU driver 32
 
 ### Comparison
 
-Medians of 4 rounds. The rounds with 3,500 tokens compare lfm3-direct and FastFlowLM. In every round the four engines ran one after another in rotated order with the same prompts, greedy decoding, 128 generated tokens, reasoning disabled and a context length of 4,096. Each run started a new process and processed a short prompt first. The ranges are in parentheses.
+Medians of 4 rounds. The rounds with 3,500 tokens compare LFM3-Direct and FastFlowLM. In every round the four engines ran one after another in rotated order with the same prompts, greedy decoding, 128 generated tokens, reasoning disabled and a context length of 4,096. Each run started a new process and processed a short prompt first. The ranges are in parentheses.
 
 **Prefill (s)**
 
-| Prompt tokens | lfm3-direct (NPU) | FastFlowLM (NPU) | llama.cpp (CPU) | llama.cpp (GPU) |
+| Prompt tokens | LFM3-Direct (NPU) | FastFlowLM (NPU) | llama.cpp (CPU) | llama.cpp (GPU) |
 |---:|---:|---:|---:|---:|
 | 64 | 0.051 (0.051–0.061) | 0.494 (0.472–0.522) | 0.269 (0.241–0.296) | 0.172 (0.166–0.201) |
 | 128 | 0.080 (0.080–0.083) | 0.459 (0.451–0.464) | 0.517 (0.434–0.579) | 0.192 (0.189–0.209) |
@@ -97,7 +97,7 @@ Medians of 4 rounds. The rounds with 3,500 tokens compare lfm3-direct and FastFl
 
 **Decode (tok/s)**
 
-| Prompt tokens | lfm3-direct (NPU) | FastFlowLM (NPU) | llama.cpp (CPU) | llama.cpp (GPU) |
+| Prompt tokens | LFM3-Direct (NPU) | FastFlowLM (NPU) | llama.cpp (CPU) | llama.cpp (GPU) |
 |---:|---:|---:|---:|---:|
 | 64 | 60.2 (57.2–60.9) | 42.6 (41.5–43.6) | 37.5 (35.9–48.5) | 56.5 (51.6–60.3) |
 | 128 | 59.9 (55.5–60.5) | 43.0 (42.1–44.3) | 36.8 (35.3–46.2) | 48.1 (46.6–50.2) |
@@ -109,7 +109,7 @@ Medians of 4 rounds. The rounds with 3,500 tokens compare lfm3-direct and FastFl
 
 **CPU load (cores)**
 
-| Prompt tokens | lfm3-direct (NPU) | FastFlowLM (NPU) | llama.cpp (CPU) | llama.cpp (GPU) |
+| Prompt tokens | LFM3-Direct (NPU) | FastFlowLM (NPU) | llama.cpp (CPU) | llama.cpp (GPU) |
 |---:|---:|---:|---:|---:|
 | 64 | <0.1 | 0.9 | 4.5 | 0.5 |
 | 128 | 0.1 | 0.2 | 4.7 | 0.5 |
@@ -122,10 +122,10 @@ Medians of 4 rounds. The rounds with 3,500 tokens compare lfm3-direct and FastFl
 - **CPU load** is the CPU time of the process during prefill and decode, divided by the elapsed time.
 - **FastFlowLM** ran `lfm3:1.7b` through `flm serve` with `--prefix-slots 0`. The values are `prefill_duration_ttft` and `decoding_speed_tps` from the API response. It processes prompts below 128 tokens on the CPU.
 - **llama.cpp** b13721 ran the same GGUF file through `llama-server` with `cache_prompt` disabled. The values are `timings` from the API response. The CPU run used 4 threads for decode and 8 for prefill, the fastest of three settings. The GPU run used the Vulkan backend on the integrated Radeon 860M with all layers offloaded.
-- **lfm3-direct** values are the time of `Engine.read()` and the rate of `Engine.step()`.
+- **LFM3-Direct** values are the time of `Engine.read()` and the rate of `Engine.step()`.
 - Windows execution speed throttling was disabled for all processes. The Windows power plan was Balanced on AC power.
 
-The prefill time of lfm3-direct includes attention on the CPU, which grows with the square of the prompt length. With 2,048 tokens or more, FastFlowLM has the shorter prefill time.
+The prefill time of LFM3-Direct includes attention on the CPU, which grows with the square of the prompt length. With 2,048 tokens or more, FastFlowLM has the shorter prefill time.
 
 ### Decode by context length
 

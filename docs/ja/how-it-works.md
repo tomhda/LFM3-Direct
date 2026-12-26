@@ -1,4 +1,4 @@
-# lfm3-direct の仕組み
+# LFM3-Direct の仕組み
 
 [使い方](README.md) · [English](../how-it-works.md)
 
@@ -81,11 +81,11 @@ prefill の検証では、別のトークン列を処理してから保存した
 
 ### 比較
 
-4 回の中央値。括弧内は範囲。3,500 トークンは lfm3-direct と FastFlowLM の 2 つを比較した。同じプロンプト、貪欲法、生成 128 トークン、思考モード無効、コンテキスト長 4,096 で、4 つのエンジンを毎回順番を入れ替えて実行した。毎回プロセスを起動し、短いプロンプトを 1 つ処理してから測定した。
+4 回の中央値。括弧内は範囲。3,500 トークンは LFM3-Direct と FastFlowLM の 2 つを比較した。同じプロンプト、貪欲法、生成 128 トークン、思考モード無効、コンテキスト長 4,096 で、4 つのエンジンを毎回順番を入れ替えて実行した。毎回プロセスを起動し、短いプロンプトを 1 つ処理してから測定した。
 
 **prefill（秒）**
 
-| プロンプトのトークン数 | lfm3-direct（NPU） | FastFlowLM（NPU） | llama.cpp（CPU） | llama.cpp（GPU） |
+| プロンプトのトークン数 | LFM3-Direct（NPU） | FastFlowLM（NPU） | llama.cpp（CPU） | llama.cpp（GPU） |
 |---:|---:|---:|---:|---:|
 | 64 | 0.051 (0.051〜0.061) | 0.494 (0.472〜0.522) | 0.269 (0.241〜0.296) | 0.172 (0.166〜0.201) |
 | 128 | 0.080 (0.080〜0.083) | 0.459 (0.451〜0.464) | 0.517 (0.434〜0.579) | 0.192 (0.189〜0.209) |
@@ -97,7 +97,7 @@ prefill の検証では、別のトークン列を処理してから保存した
 
 **decode（tok/s）**
 
-| プロンプトのトークン数 | lfm3-direct（NPU） | FastFlowLM（NPU） | llama.cpp（CPU） | llama.cpp（GPU） |
+| プロンプトのトークン数 | LFM3-Direct（NPU） | FastFlowLM（NPU） | llama.cpp（CPU） | llama.cpp（GPU） |
 |---:|---:|---:|---:|---:|
 | 64 | 60.2 (57.2〜60.9) | 42.6 (41.5〜43.6) | 37.5 (35.9〜48.5) | 56.5 (51.6〜60.3) |
 | 128 | 59.9 (55.5〜60.5) | 43.0 (42.1〜44.3) | 36.8 (35.3〜46.2) | 48.1 (46.6〜50.2) |
@@ -109,7 +109,7 @@ prefill の検証では、別のトークン列を処理してから保存した
 
 **CPU 負荷（コア数）**
 
-| プロンプトのトークン数 | lfm3-direct（NPU） | FastFlowLM（NPU） | llama.cpp（CPU） | llama.cpp（GPU） |
+| プロンプトのトークン数 | LFM3-Direct（NPU） | FastFlowLM（NPU） | llama.cpp（CPU） | llama.cpp（GPU） |
 |---:|---:|---:|---:|---:|
 | 64 | <0.1 | 0.9 | 4.5 | 0.5 |
 | 128 | 0.1 | 0.2 | 4.7 | 0.5 |
@@ -122,10 +122,10 @@ prefill の検証では、別のトークン列を処理してから保存した
 - **CPU 負荷**は、prefill と decode の間のプロセスの CPU 時間を経過時間で割った値。
 - **FastFlowLM** は `flm serve` に `--prefix-slots 0` を付けて `lfm3:1.7b` を実行した。値は API の応答の `prefill_duration_ttft` と `decoding_speed_tps`。128 トークン未満のプロンプトは CPU で処理する。
 - **llama.cpp** b13721 は、同じ GGUF を `llama-server` で `cache_prompt` を無効にして実行した。値は API の応答の `timings`。CPU では、3 つの設定のうち最も速かった decode 4 スレッド、prefill 8 スレッドを使った。GPU では、内蔵の Radeon 860M に全層をオフロードし、Vulkan バックエンドを使った。
-- **lfm3-direct** の値は `Engine.read()` の時間と `Engine.step()` の速度。
+- **LFM3-Direct** の値は `Engine.read()` の時間と `Engine.step()` の速度。
 - すべてのプロセスで、Windows の実行速度の制限（execution speed throttling）を無効にした。Windows の電源プランは「バランス」、AC 電源に接続。
 
-lfm3-direct の prefill の時間には CPU で実行する Attention が含まれ、プロンプトの長さの 2 乗に比例して増える。2,048 トークン以上では、FastFlowLM の方が prefill の時間が短い。
+LFM3-Direct の prefill の時間には CPU で実行する Attention が含まれ、プロンプトの長さの 2 乗に比例して増える。2,048 トークン以上では、FastFlowLM の方が prefill の時間が短い。
 
 ### コンテキスト長ごとの decode
 
