@@ -23,8 +23,8 @@ XRT_SDK = ("https://github.com/Xilinx/XRT/releases/download/2.21.75/xrt_windows_
 STREAMS = [
     ("graph", "first", "lfm3", 524, 524, 65),
     ("graph", "middle", None, 475, 475, 61),
-    ("graph", "last", None, 2447, 2447, 304),
-    ("graph", "last_no_head", None, 2447, 447, 54),
+    ("graph", "last", None, 1447, 1447, 304),
+    ("graph", "last_no_head", None, 1447, 447, 54),
     ("prompt_graph", "prompt_first", "prompt", 1052, 19),
     ("prompt_graph", "prompt_middle", None, 952, 15),
     ("prompt_graph", "prompt_last", None, 502, 8),

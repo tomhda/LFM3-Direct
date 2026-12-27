@@ -12,14 +12,14 @@ from aie.dialects.aie import *
 from aie.dialects.aiex import *
 from aie.helpers.dialects.scf import _for as loop
 
-stride, chunks, rounds = map(int, sys.argv[1:4])  # chunks between cores, chunks sent per core, result rounds
+stride, chunks, rounds = map(int, sys.argv[1:4])  # chunks of a stream, chunks sent of it, result rounds
 i32 = lambda n: np.ndarray[(n,), np.dtype[np.int32]]
 f32 = lambda n: np.ndarray[(n,), np.dtype[np.float32]]
 P, C = ObjectFifoPort.Produce, ObjectFifoPort.Consume
 CORES, GROUP = 16, 4
-W, BLOCK, STAGE, NARROW, WIDE = 2304, 64, 16, 1216, 4096  # words, as in layout.h
+W, BLOCK, STAGE, NARROW, WIDE = 2304, 64, 16, 1088, 4096  # words, as in layout.h
 FIELDS = ("rounds", "sub", "round_chunks", "groups", "group_chunks", "before", "blocks")  # Stage words 1..7
-TAIL, STAGES = 11, 12
+TAIL, STAGES = 10, 11
 
 with mlir_mod_ctx() as ctx:
     @device(AIEDevice.npu2)
@@ -30,7 +30,7 @@ with mlir_mod_ctx() as ctx:
             init_x=[i32(W), i32(STAGE), i32(NARROW), i32(WIDE)],
             clear_acc=[f32(32)],
             stash=[f32(32), n32, f32(384)],
-            stream_product=[i32(STAGE), n32, i32(NARROW), i32(W), f32(32)],
+            stream_product=[n32, i32(NARROW), i32(W), f32(32)],
             plain_product=[i32(STAGE), n32, i32(NARROW), i32(WIDE), i32(W), f32(32)],
             make_stream=[i32(STAGE), f32(384), i32(BLOCK)],
             take_stream=[i32(STAGE), n32, i32(BLOCK * CORES), i32(WIDE)],
@@ -66,10 +66,10 @@ with mlir_mod_ctx() as ctx:
                 field = lambda i: memref.load(stage, [arith.constant(i, index=True)])
                 number = lambda i: arith.index_cast(i, to=T.i32())
 
-                def products(name, count, *x):
+                def products(name, count, *x, first=()):
                     f["clear_acc"](acc)
                     for c in loop(0, count):
-                        f[name](stage, number(c), *x, w[n].acquire(C, 1), acc)
+                        f[name](*first, number(c), *x, w[n].acquire(C, 1), acc)
                         w[n].release(C, 1)
 
                 def exchange(make, take):
@@ -101,7 +101,7 @@ with mlir_mod_ctx() as ctx:
                                 f["stash"](acc, number(i), own)
                             exchange(lambda b: f["make_stream"](stage, own, b), lambda b: f["take_stream"](stage, number(r), b, wide))
                         for g in loop(0, s["groups"]):
-                            products("plain_product", s["group_chunks"], narrow, wide)
+                            products("plain_product", s["group_chunks"], narrow, wide, first=(stage,))
                             f["stash"](acc, number(g), own)
                         for _ in loop(0, field(TAIL)):
                             tail = w[n].acquire(C, 1)
@@ -116,11 +116,14 @@ with mlir_mod_ctx() as ctx:
         for n, t in enumerate(cores):
             program(n, t)
 
-        @runtime_sequence(i32(stride * W * CORES), i32(rounds * BLOCK * CORES))
+        align = 512 * 1024 // 4
+        step = -(-stride * W // align) * align  # words between the streams, as in engine.cpp
+
+        @runtime_sequence(i32(step * CORES), i32(rounds * BLOCK * CORES))
         def run(A, D):
             npu_dma_memcpy_nd(every, 0, D, sizes=[1, 1, 1, rounds * BLOCK * CORES])
             for i, fifo in enumerate(w):
-                npu_dma_memcpy_nd(fifo, 1 + i % 2, A, offsets=[0, 0, 0, i * stride * W], sizes=[1, 1, 1, chunks * W])
+                npu_dma_memcpy_nd(fifo, 1 + i % 2, A, offsets=[0, 0, 0, i * step], sizes=[1, 1, 1, chunks * W])
             dma_wait(every)
 
     print(ctx.module)

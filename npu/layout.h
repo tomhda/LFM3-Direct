@@ -16,12 +16,11 @@ struct Stage {
   int32_t group_chunks;
   int32_t before;       // tail: 1 if the squared sums are exchanged first
   int32_t blocks;       // tail: blocks of 32 values sent per core
-  int32_t six;          // streamed part uses 6-bit weights
   int32_t gate;         // streamed part returns silu(a) * b as the next x
   int32_t wide;         // plain part reads x from the 7,680 buffer
   int32_t tail;         // 1 if a tail chunk follows; a stage without one is the last of its run
   int32_t stages;       // init only
-  int32_t pad[3];
+  int32_t pad[4];
 };
 enum { kNothing, kResidual, kShortConv };
 
@@ -30,8 +29,8 @@ constexpr int kTailSlot = 64;                               // tail: ring slot o
 constexpr int kTailPost = 128, kTailNorm = 1024;            // residual: 128 post norm weights, 2,048 norm weights
 constexpr int kTailConv = 1024, kTailState = 1024 + 3584;   // convolution: [7][128] weights, [7][128] states
 
-// x buffers. Sums are -136 * sum(32 inputs), or -160 * sum(16 inputs) for 6-bit weights.
-constexpr int kNarrowSix = 256, kNarrowX = 768, kNarrowBytes = 768 + 4096;   // sums[64], sums6[128], x[2048]
+// x buffers. Sums are -136 * sum(32 inputs).
+constexpr int kNarrowX = 256, kNarrowBytes = 256 + 4096;                     // sums[64], x[2048]
 constexpr int kWideX = 1024, kWideBytes = 1024 + 15360;                      // sums[240], x[7680]
 
 // One block travels to every core and to the host. 16 of them form one round, in core order.

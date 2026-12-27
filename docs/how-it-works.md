@@ -8,8 +8,8 @@ LFM3-1.7B has 24 layers: 13 with a short convolution (kernel size 7) and 11 with
 
 | Device | Work |
 |---|---|
-| NPU | All matrix products, RMSNorm, residual additions, SiLU gates and short convolutions of the 24 layers, and the output layer |
-| CPU (AVX-512) | Embedding lookup, attention with RoPE, and the KV cache |
+| NPU | All matrix products, RMSNorm, residual additions, SiLU gates and short convolutions of the 24 layers, and a 4-bit output layer |
+| CPU (AVX-512) | Embedding lookup, attention with RoPE, the KV cache, and the recomputation of the largest logits |
 
 One NPU run covers everything from the output of one attention layer to the input of the next. A forward pass takes 12 runs, for one token in decode or for 32 tokens in prefill.
 
@@ -29,10 +29,17 @@ One NPU run covers everything from the output of one attention layer to the inpu
 
 Decode uses 16 cores, two per column.
 
-- Each of the two MM2S channels of a shim tile feeds one core with weights. The cores divide the rows of every matrix in units of 32.
+- Each of the two MM2S channels of a shim tile feeds one core with weights. The cores divide the rows of every matrix in units of 32. The weights of each core start at a multiple of 512 KB.
 - The weight stream also carries descriptions of the next operations, normalization weights and convolution states. A single xclbin therefore runs every layer.
 - Four neighboring cores collect their results through shared memory. One memory tile joins the four groups and broadcasts them to all cores and to the host. Every core keeps the complete residual stream and builds the input of the next product itself.
 - Four instruction streams (first, middle, last, and last without the output layer) set the length of the transfers.
+- The host writes a mark at the end of the result buffer and continues as soon as the NPU has overwritten it. It collects the completion signal of the driver after it has started the next run.
+
+### Output layer
+
+The NPU computes the logits of the whole vocabulary with an output layer quantized to the Q4_0 format. The CPU then recomputes at least the 256 largest ones with the Q6_K weights of the GGUF file and a float32 input. The other logits remain approximations from the 4-bit weights.
+
+The output layer takes 147 MB of transfers per token, half of what one byte per value would take.
 
 ## Prefill
 
@@ -55,7 +62,7 @@ The chat template of LFM3 removes the reasoning from earlier answers. With reaso
 ## Numerics
 
 - The engine reads the Q4_0 weights of the GGUF file without requantization. Their scales are exactly representable in bfloat16.
-- The Q6_K output layer is expanded to one byte per value, with its scales rounded to bfloat16.
+- The output layer for the NPU is quantized from Q6_K to the Q4_0 format, with the scale of every 32 values chosen for the smallest squared error. The recomputation on the CPU uses the Q6_K values unchanged.
 - Decode converts a weight `q` to the bfloat16 value `128 + q` by combining it with `0x4300`. A correction from the sum of the inputs removes the offset.
 - Decode rounds the inputs of matrix products to bfloat16. Prefill represents them as the sum of two bfp16 values, which share an exponent among 8 values and have 8-bit mantissas. Both accumulate in float32.
 - Products of two float32 values are split into high and low bfloat16 parts.
@@ -66,12 +73,14 @@ When it loads a model, the engine compares every stage of the first NPU run and 
 
 [`check_model.py`](../check_model.py) compares the logits with the LFM3 layers of transformers, computed in float32 with the weights of the same GGUF file. It uses four prompts of 19 to 442 tokens with 232 tokens generated greedily after them, and a context of 4,000 tokens with 40 generated tokens.
 
-| Processing | Positions | Same argmax | Relative L2 error of the logits, median per prompt |
-|---|---|---:|---:|
-| Decode only | 232 generated tokens | 232 / 232 | |
-| Decode only | All 744 positions | 734 / 744 | 0.0022–0.0038 (every 8th position) |
-| Prefill, then decode | 236 positions from the end of the prompts | 236 / 236 | 0.0024–0.0028 |
-| Prefill | Every 100th position up to 4,000, and 40 generated tokens | 80 / 80 | 0.0041 |
+| Processing | Positions | Same argmax | Relative L2 error of the 50 largest logits | Relative L2 error of all logits |
+|---|---|---:|---:|---:|
+| Decode only | 232 generated tokens | 232 / 232 | | |
+| Decode only | All 744 positions | 734 / 744 | | 0.039–0.048 (every 8th position) |
+| Prefill, then decode | 236 positions from the end of the prompts | 236 / 236 | 0.0010 | 0.038–0.044 |
+| Prefill | Every 100th position up to 4,000, and 40 generated tokens | 80 / 80 | 0.0014 | 0.054 |
+
+Errors are medians per prompt. Most of the error of all logits comes from the 4-bit approximation of the logits that are not recomputed.
 
 The prefill test first processes other tokens and returns to a saved state, which covers context reuse. All 10 differences are in the 442-token prompt. In that prompt, rounding only the inputs of matrix products to bfloat16 in transformers changes the argmax at 7 positions, with a median relative L2 error of 0.0039.
 
@@ -85,7 +94,7 @@ Medians of 4 rounds. The rounds with 3,500 tokens compare LFM3-Direct and FastFl
 
 **Prefill (s)**
 
-| Prompt tokens | LFM3-Direct (NPU) | FastFlowLM (NPU) | llama.cpp (CPU) | llama.cpp (GPU) |
+| Prompt tokens | LFM3-Direct v0.1.0 (NPU) | FastFlowLM (NPU) | llama.cpp (CPU) | llama.cpp (GPU) |
 |---:|---:|---:|---:|---:|
 | 64 | 0.051 (0.051–0.061) | 0.494 (0.472–0.522) | 0.269 (0.241–0.296) | 0.172 (0.166–0.201) |
 | 128 | 0.080 (0.080–0.083) | 0.459 (0.451–0.464) | 0.517 (0.434–0.579) | 0.192 (0.189–0.209) |
@@ -97,7 +106,7 @@ Medians of 4 rounds. The rounds with 3,500 tokens compare LFM3-Direct and FastFl
 
 **Decode (tok/s)**
 
-| Prompt tokens | LFM3-Direct (NPU) | FastFlowLM (NPU) | llama.cpp (CPU) | llama.cpp (GPU) |
+| Prompt tokens | LFM3-Direct v0.1.0 (NPU) | FastFlowLM (NPU) | llama.cpp (CPU) | llama.cpp (GPU) |
 |---:|---:|---:|---:|---:|
 | 64 | 60.2 (57.2–60.9) | 42.6 (41.5–43.6) | 37.5 (35.9–48.5) | 56.5 (51.6–60.3) |
 | 128 | 59.9 (55.5–60.5) | 43.0 (42.1–44.3) | 36.8 (35.3–46.2) | 48.1 (46.6–50.2) |
@@ -109,7 +118,7 @@ Medians of 4 rounds. The rounds with 3,500 tokens compare LFM3-Direct and FastFl
 
 **CPU load (cores)**
 
-| Prompt tokens | LFM3-Direct (NPU) | FastFlowLM (NPU) | llama.cpp (CPU) | llama.cpp (GPU) |
+| Prompt tokens | LFM3-Direct v0.1.0 (NPU) | FastFlowLM (NPU) | llama.cpp (CPU) | llama.cpp (GPU) |
 |---:|---:|---:|---:|---:|
 | 64 | <0.1 | 0.9 | 4.5 | 0.5 |
 | 128 | 0.1 | 0.2 | 4.7 | 0.5 |
@@ -129,14 +138,15 @@ The prefill time of LFM3-Direct includes attention on the CPU, which grows with 
 
 ### Decode by context length
 
-32 tokens at each position, two runs.
+Two runs of 32 tokens at each position, with a newer version than the v0.1.0 of the comparison above.
 
-| Position | tok/s | NPU (ms/token) | Attention (ms/token) |
-|---:|---:|---:|---:|
-| 128 | 60.2–61.6 | 15.6–16.0 | 0.3 |
-| 512 | 58.8–60.0 | 15.6–15.9 | 0.7–0.8 |
-| 1,024 | 56.6–58.0 | 15.7–16.0 | 1.2–1.3 |
-| 2,048 | 53.7–54.2 | 15.9–16.0 | 2.2–2.3 |
+| Position | tok/s | NPU (ms/token) | Attention (ms/token) | CPU load (cores) |
+|---:|---:|---:|---:|---:|
+| 128 | 69.7–70.1 | 13.3–13.4 | 0.3 | 0.4–0.5 |
+| 512 | 67.4–67.8 | 13.4–13.5 | 0.7 | 0.5 |
+| 1,024 | 65.5–66.4 | 13.4–13.6 | 0.9–1.0 | 0.5–0.7 |
+| 2,048 | 62.1–63.7 | 13.5–13.8 | 1.5 | 0.6 |
+| 3,500 | 60.5–61.2 | 13.4–13.8 | 2.1–2.2 | 0.4–0.8 |
 
 ### Conversations
 

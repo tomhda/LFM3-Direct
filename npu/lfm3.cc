@@ -3,32 +3,24 @@
 #include "layout.h"
 #include "simd.h"
 
-// 32 rows. Weights are q + offset in 4 or 8 bits; 0x43qq is exactly 128 + q in bfloat16.
-template <int Inputs, int Blocks, bool Six>
-INLINE void product(const bfloat16 *__restrict x, const float *__restrict sums, const uint8_t *__restrict w, float *__restrict out) {
+// 32 rows x 512 columns. Weights are q + 8 in 4 bits; 0x43qq is exactly 128 + q in bfloat16.
+static __attribute__((noinline)) void product(const bfloat16 *__restrict x, const float *__restrict sums, const uint8_t *__restrict w, float *__restrict out) {
   const aie::vector<uint8, 64> top = aie::broadcast<uint8, 64>(0x43);
   const B one = all(1.0f);
   A t = load(out);
-  for (int b = 0; b < Blocks; b++) {
+  for (int b = 0; b < 16; b++) {
     const B scale = aie::load_v<32>((const bfloat16 *)w);
     w += 64;
     A s = acc(aie::broadcast<float, 32>(sums[b]));
     for (int i = 0; i < 8; i++) chess_prepare_for_pipelining {
-      if constexpr (Six) {
-        const auto [a0, a1] = aie::interleave_zip(aie::load_v<64>(w), top, 1);
-        s = aie::mac(s, a0.template cast_to<bfloat16>(), aie::broadcast<bfloat16, 32>(x[0]));
-        s = aie::mac(s, a1.template cast_to<bfloat16>(), aie::broadcast<bfloat16, 32>(x[1]));
-        x += 2;
-      } else {
-        const aie::vector<uint4, 128> q = aie::load_v<64>(w).template cast_to<uint4>();
-        const auto [a0, a1] = aie::interleave_zip(q.template extract<64>(0).unpack(), top, 1);
-        const auto [a2, a3] = aie::interleave_zip(q.template extract<64>(1).unpack(), top, 1);
-        s = aie::mac(s, a0.template cast_to<bfloat16>(), aie::broadcast<bfloat16, 32>(x[0]));
-        s = aie::mac(s, a1.template cast_to<bfloat16>(), aie::broadcast<bfloat16, 32>(x[1]));
-        s = aie::mac(s, a2.template cast_to<bfloat16>(), aie::broadcast<bfloat16, 32>(x[2]));
-        s = aie::mac(s, a3.template cast_to<bfloat16>(), aie::broadcast<bfloat16, 32>(x[3]));
-        x += 4;
-      }
+      const aie::vector<uint4, 128> q = aie::load_v<64>(w).template cast_to<uint4>();
+      const auto [a0, a1] = aie::interleave_zip(q.template extract<64>(0).unpack(), top, 1);
+      const auto [a2, a3] = aie::interleave_zip(q.template extract<64>(1).unpack(), top, 1);
+      s = aie::mac(s, a0.template cast_to<bfloat16>(), aie::broadcast<bfloat16, 32>(x[0]));
+      s = aie::mac(s, a1.template cast_to<bfloat16>(), aie::broadcast<bfloat16, 32>(x[1]));
+      s = aie::mac(s, a2.template cast_to<bfloat16>(), aie::broadcast<bfloat16, 32>(x[2]));
+      s = aie::mac(s, a3.template cast_to<bfloat16>(), aie::broadcast<bfloat16, 32>(x[3]));
+      x += 4;
       w += 64;
     }
     const B hi = s.to_vector<bfloat16>();
@@ -37,12 +29,6 @@ INLINE void product(const bfloat16 *__restrict x, const float *__restrict sums, 
     t = aie::mac(t, s.to_vector<bfloat16>(), scale);
   }
   aie::store_v(out, t.to_vector<float>());
-}
-static __attribute__((noinline)) void product4(const bfloat16 *x, const float *sums, const uint8_t *w, float *out) {
-  product<32, 16, false>(x, sums, w, out);
-}
-static __attribute__((noinline)) void product6(const bfloat16 *x, const float *sums, const uint8_t *w, float *out) {
-  product<16, 16, true>(x, sums, w, out);
 }
 
 extern "C" {
@@ -70,16 +56,14 @@ void send_four(const int32 *before, const int32 *own, const int32 *next, int32 *
 void clear_acc(float *a) { aie::store_v(a, aie::zeros<float, 32>()); }
 void stash(const float *a, int32_t i, float *own) { aie::store_v(own + i * 32, aie::load_v<32>(a)); }
 
-void stream_product(const int32 *stage, int32_t c, const int32 *narrow, const int32 *w, float *a) {
+void stream_product(int32_t c, const int32 *narrow, const int32 *w, float *a) {
   const uint8_t *n = (const uint8_t *)narrow;
-  const bfloat16 *x = (const bfloat16 *)(n + kNarrowX);
-  if (((const Stage *)stage)->six) product6(x + c * 256, (const float *)(n + kNarrowSix) + c * 16, (const uint8_t *)w, a);
-  else product4(x + c * 512, (const float *)n + c * 16, (const uint8_t *)w, a);
+  product((const bfloat16 *)(n + kNarrowX) + c * 512, (const float *)n + c * 16, (const uint8_t *)w, a);
 }
 void plain_product(const int32 *stage, int32_t c, const int32 *narrow, const int32 *wide, const int32 *w, float *a) {
   const bool from_wide = ((const Stage *)stage)->wide;
   const uint8_t *n = (const uint8_t *)(from_wide ? wide : narrow);
-  product4((const bfloat16 *)(n + (from_wide ? kWideX : kNarrowX)) + c * 512, (const float *)n + c * 16, (const uint8_t *)w, a);
+  product((const bfloat16 *)(n + (from_wide ? kWideX : kNarrowX)) + c * 512, (const float *)n + c * 16, (const uint8_t *)w, a);
 }
 
 void make_stream(const int32 *stage, const float *own, int32 *block) {
@@ -183,20 +167,13 @@ void finish(int32 *stage, const int32 *tail, const float *h, const float *scratc
   copy(tail, stage, 64);
   if (op != kResidual) return;
   const float *weight = (const float *)((const uint8_t *)tail + kTailNorm);
-  float *sums = (float *)narrow, *sums6 = (float *)((uint8_t *)narrow + kNarrowSix);
+  float *sums = (float *)narrow;
   bfloat16 *x = (bfloat16 *)((uint8_t *)narrow + kNarrowX);
   const D k = inverse_rms(aie::broadcast<float, 32>(aie::reduce_add(aie::load_v<32>(scratch))));
-  const bool six = ((const Stage *)stage)->six;
   for (int i = 0; i < 64; i++) {
     const B v = mul(split(mul(split(load(h + i * 32)), split(load(weight + i * 32)))), k).to_vector<bfloat16>();
     aie::store_v(x + i * 32, v);
-    if (six) {
-      const F s = A(aie::mul(v, all(-160.0f))).to_vector<float>();
-      sums6[i * 2] = aie::reduce_add(s.extract<16>(0));
-      sums6[i * 2 + 1] = aie::reduce_add(s.extract<16>(1));
-    } else {
-      sums[i] = sum_of(v, -136.0f);
-    }
+    sums[i] = sum_of(v, -136.0f);
   }
 }
 }

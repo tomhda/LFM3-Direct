@@ -31,6 +31,8 @@ constexpr int kDim = 2048, kFfn = 7680, kLayers = 24, kHeads = 16, kKv = 4, kHea
 constexpr int kConv = 7, kWindow = 256;
 constexpr int kRows = 32, kRuns = 12, kPairs = kCores, kLanes = 16;  // kLanes: floats in a vector
 constexpr float kEps = 1e-5f;
+constexpr size_t kRow6 = kDim / 256 * 210, kRow4 = kDim / 32 * 18;  // bytes of 2,048 values as Q6_K and as Q4_0
+constexpr int kBest = 256;                                           // logits computed again, see refine()
 
 double now() {
   return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -201,7 +203,58 @@ void row6(const uint8_t* p, float* y) {
   }
 }
 
-// One chunk holds 16 blocks: 32 bfloat16 scales, then 32 rows of 32 4-bit values (or of 16 6-bit values in bytes).
+float dot6(const uint8_t* p, const float* x) {  // a row of the output layer times x
+  const __m512i low = _mm512_set1_epi8(15), two = _mm512_set1_epi8(48), middle = _mm512_set1_epi8(32);
+  __m512 y = _mm512_setzero_ps();
+  for (int b = 0; b < kDim / 256; b++, p += 210) {
+    __m512 sum = _mm512_setzero_ps();
+    for (int j = 0; j < 2; j++) {
+      const __m512i a = _mm512_loadu_si512(p + j * 64);
+      const __m256i h = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 128 + j * 32));
+      const __m512i high = _mm512_inserti64x4(_mm512_castsi256_si512(h), _mm256_srli_epi16(h, 2), 1);
+      const __m512i q[2] = {_mm512_or_si512(_mm512_and_si512(a, low), _mm512_and_si512(_mm512_slli_epi16(high, 4), two)),
+                            _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi16(a, 4), low), _mm512_and_si512(high, two))};
+      for (int k = 0; k < 2; k++) {
+        alignas(64) int8_t v[64];
+        _mm512_store_si512(v, _mm512_sub_epi8(q[k], middle));
+        for (int i = 0; i < 4; i++, x += 16) {
+          const __m512 value = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_load_si128(reinterpret_cast<const __m128i*>(v + i * 16))));
+          sum = _mm512_fmadd_ps(_mm512_mul_ps(value, _mm512_loadu_ps(x)), _mm512_set1_ps(static_cast<int8_t>(p[192 + j * 8 + k * 4 + i])), sum);
+        }
+      }
+    }
+    y = _mm512_fmadd_ps(sum, _mm512_set1_ps(half(p + 208)), y);
+  }
+  return _mm512_reduce_add_ps(y);
+}
+// 2,048 values as Q4_0. Of a few scales, the one with the smallest squared error.
+void row4(const float* v, uint8_t* out) {
+  for (int g = 0; g < kDim / 32; g++, v += 32, out += 18) {
+    const __m512 a = _mm512_loadu_ps(v), b = _mm512_loadu_ps(v + 16);
+    float big = 0;
+    for (int i = 0; i < 32; i++)
+      if (std::abs(v[i]) > std::abs(big)) big = v[i];
+    float scale = 0, best = 0;
+    __m512 qa = _mm512_setzero_ps(), qb = qa;
+    for (float to = -8.6f; big != 0 && to < -5.7f; to += 0.4f) {
+      const __m512 k = _mm512_set1_ps(to / big), low = _mm512_set1_ps(-8.f), high = _mm512_set1_ps(7.f);
+      const auto round = [&](__m512 x) { return _mm512_min_ps(_mm512_max_ps(_mm512_roundscale_ps(_mm512_mul_ps(x, k), 0), low), high); };
+      const __m512 c = round(a), d = round(b);
+      const float vq = _mm512_reduce_add_ps(_mm512_fmadd_ps(a, c, _mm512_mul_ps(b, d))), qq = _mm512_reduce_add_ps(_mm512_fmadd_ps(c, c, _mm512_mul_ps(d, d)));
+      if (vq * vq <= best * qq) continue;
+      best = vq * vq / qq;
+      scale = vq / qq;
+      qa = c;
+      qb = d;
+    }
+    const uint16_t h = static_cast<uint16_t>(_mm_cvtsi128_si32(_mm_cvtps_ph(_mm_set_ss(scale), 0)));
+    std::memcpy(out, &h, 2);
+    const __m128i eight = _mm_set1_epi8(8), l = _mm_add_epi8(_mm512_cvtepi32_epi8(_mm512_cvtps_epi32(qa)), eight), u = _mm_add_epi8(_mm512_cvtepi32_epi8(_mm512_cvtps_epi32(qb)), eight);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out + 2), _mm_or_si128(l, _mm_slli_epi16(u, 4)));
+  }
+}
+
+// One chunk holds 16 blocks: 32 bfloat16 scales, then 32 rows of 32 4-bit values.
 void pack4(const Rows& rows, size_t first, int column, uint8_t* out) {
   alignas(64) uint8_t chunk[kChunkBytes];
   for (int b = 0; b < 16; b++) {
@@ -225,21 +278,6 @@ void pack4(const Rows& rows, size_t first, int column, uint8_t* out) {
   }
   std::memcpy(out, chunk, kChunkBytes);
 }
-void pack6(const uint8_t* table, size_t first, int column, uint8_t* out) {
-  alignas(64) uint8_t chunk[kChunkBytes];
-  for (int r = 0; r < kRows; r++) {
-    const uint8_t* p = table + ((first + r) * (kDim / 256) + column) * 210;
-    int8_t q[256];
-    unpack6(p, q);
-    for (int b = 0; b < 16; b++) {
-      const uint16_t scale = brain(half(p + 208) * static_cast<int8_t>(p[192 + b]));
-      std::memcpy(chunk + b * 576 + r * 2, &scale, 2);
-      for (int i = 0; i < 16; i++) chunk[b * 576 + 64 + i * 32 + r] = static_cast<uint8_t>(q[b * 16 + i] + 32);
-    }
-  }
-  std::memcpy(out, chunk, kChunkBytes);
-}
-
 // A piece holds 32 rows x 256 columns, 4-bit values with sign. Rows behind the last one are 0.
 void pack_piece(const Rows& rows, size_t first, int column, uint8_t* out) {
   alignas(64) Piece piece{};
@@ -264,9 +302,12 @@ struct Shape {
   const char* name;
   int stride, chunks, results;  // the same table is in build.py. Prompts: pieces per pair of cores, groups per core
 };
-constexpr Shape shapes[kShapes] = {{"first", 524, 524, 65}, {"middle", 475, 475, 61}, {"last", 2447, 2447, 304}, {"last_no_head", 2447, 447, 54},
+constexpr Shape shapes[kShapes] = {{"first", 524, 524, 65}, {"middle", 475, 475, 61}, {"last", 1447, 1447, 304}, {"last_no_head", 1447, 447, 54},
                                    {"prompt_first", 1052, 1052, 19}, {"prompt_middle", 952, 952, 15}, {"prompt_last", 502, 502, 8}};
 constexpr size_t result_bytes(int shape) { return size_t(shapes[shape].results) * (shape < kPromptFirst ? kRoundBytes : 2 * kPairs * kGroupBytes); }
+// The streams of the cores start at multiples of 512 KB, as in graph.py. The NPU reads them about 3% faster than streams that follow each other.
+constexpr size_t kStreamAlign = 512 << 10;
+constexpr size_t stream_bytes(int shape) { return (size_t(shapes[shape].stride) * kChunkBytes + kStreamAlign - 1) / kStreamAlign * kStreamAlign; }
 
 // One xclbin with its shapes. Buffers can be shared between two of them.
 class Npu {
@@ -296,16 +337,85 @@ class Npu {
     run.set_arg(4, results_);
     return run;
   }
-  // The results stay valid until the next run.
+  // The results stay valid until the next run. The driver reports the end of a run about 60 us after the last result has arrived, so
+  // the host fills the end of every result stream with marks, sleeps for the first part of a run and then waits until no mark is left.
+  // The report is collected during the next run or by finish(). In 21,000 runs no line arrived after the last one of its stream.
+  // The marks must not be streaming stores: some stayed in the cache and later replaced results.
   template <class T> const T* execute(int shape, xrt::run& run) {
+    char* const data = results_.map<char*>();
+    const size_t bytes = result_bytes(shape);
+    const size_t streams = shape < kPromptFirst ? 1 : kPairs, stream = bytes / streams, watched = shape < kPromptFirst ? kRoundBytes : 2 * kGroupBytes;
+    const __m512i marks = _mm512_set1_epi32(kMark);
+    if (last_ == &run) finish();  // it cannot start again before
+    for (size_t end = stream; end <= bytes; end += stream)
+      for (size_t at = end - watched; at < end; at += 64) _mm512_store_si512(data + at, marks), _mm_clflushopt(data + at);
+    _mm_mfence();
     run.start();
-    const auto state = run.wait(std::chrono::milliseconds(2000));
-    require(state == ERT_CMD_STATE_COMPLETED, std::string("NPU run failed: ") + shapes[shape].name + " state " + std::to_string(state));
-    results_.sync(XCL_BO_SYNC_BO_FROM_DEVICE, result_bytes(shape), 0);
+    std::swap(running_, before_);
+    std::swap(running_shape_, before_shape_);
+    running_ = run;
+    last_ = &run;
+    running_shape_ = shape;
+    const double started = now(), limit = started + 50;
+    try {
+      collect(before_, before_shape_);
+    } catch (...) {
+      running_.wait(std::chrono::milliseconds(2000));  // the caller may change the weights after an error
+      throw;
+    }
+    if (usual_[shape] > kAwake) {
+      LARGE_INTEGER due;  // in units of 100 ns from now
+      due.QuadPart = -static_cast<LONGLONG>((usual_[shape] - kAwake) * 1e4);
+      if (timer_ && SetWaitableTimer(timer_.get(), &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(timer_.get(), 100);
+    }
+    const auto arrived = [&] {
+      for (size_t end = stream; end <= bytes; end += stream)
+        for (size_t at = end - watched; at < end; at += 64)
+          while (_mm512_cmpeq_epi32_mask(_mm512_load_si512(data + at), marks)) {
+            _mm_clflushopt(data + at);
+            _mm_mfence();
+            _mm_pause();
+            if (now() > limit) return false;
+          }
+      return true;
+    };
+    if (!arrived()) finish();  // the report decides
+    const double took = now() - started;
+    usual_[shape] = usual_[shape] == 0 ? took : std::min(took, usual_[shape] + 0.01);
+    results_.sync(XCL_BO_SYNC_BO_FROM_DEVICE, bytes, 0);
     return results_.map<const T*>();
+  }
+  void finish() {
+    last_ = nullptr;
+    collect(running_, running_shape_);
+  }
+
+  ~Npu() {
+    for (auto* run : {&before_, &running_})
+      try {
+        if (*run) run->wait(std::chrono::milliseconds(2000));
+      } catch (...) {
+      }
   }
 
  private:
+  static constexpr int kMark = 0x7fdeadbe;  // a NaN that no result contains
+  void collect(xrt::run& run, int shape) {
+    if (!run) return;
+    const auto state = run.wait(std::chrono::milliseconds(2000));
+    require(state == ERT_CMD_STATE_COMPLETED, std::string("NPU run failed: ") + shapes[shape].name + " state " + std::to_string(state));
+    run = {};
+  }
+
+  struct Close {
+    void operator()(void* handle) const { CloseHandle(handle); }
+  };
+  static constexpr double kAwake = 0.7;  // ms before the usual end of a run. The timer of Windows can be 0.5 ms late.
+  double usual_[kShapes] = {};           // ms from the start to the last result
+  std::unique_ptr<void, Close> timer_{CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS)};
+  xrt::run running_, before_;            // the runs whose end the driver has not reported yet
+  const xrt::run* last_ = nullptr;       // the same one, as its owner knows it
+  int running_shape_ = 0, before_shape_ = 0;
   xrt::device& device_;
   xrt::hw_context context_;
   xrt::kernel kernel_;
@@ -333,7 +443,7 @@ struct Run {
   xrt::bo weights;
   uint8_t* data = nullptr;
   xrt::run run, short_run;
-  uint8_t* chunk(int core, int index) const { return data + (size_t(core) * shapes[shape].stride + index) * kChunkBytes; }
+  uint8_t* chunk(int core, int index) const { return data + core * stream_bytes(shape) + size_t(index) * kChunkBytes; }
 };
 struct PromptRun {  // the same stages for a batch of tokens
   int shape = kPromptMiddle;
@@ -360,6 +470,15 @@ class Model {
     SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &power, sizeof power);
     table_ = file_.at("token_embd.weight", 14, {kDim, kVocab}).data;
     norm_ = file_.floats("output_norm.weight", {kDim});
+    std::vector<uint8_t> head(size_t(kVocab) * kRow4);
+    head_.resize(kVocab);
+#pragma omp parallel for schedule(static)
+    for (int r = 0; r < kVocab; r++) {
+      float v[kDim];
+      row6(table_ + size_t(r) * kRow6, v);
+      row4(v, &head[size_t(r) * kRow4]);
+      head_[r] = &head[size_t(r) * kRow4];
+    }
     for (int l = 0; l < kLayers; l++) load(l);
     for (int i = 0; i < kRuns; i++) build(i), build_prompt(i);
     // Pairs 32..63 are not rotated in full attention layers (partial rotary factor 0.5).
@@ -368,7 +487,10 @@ class Model {
       inv_freq_[1][i] = std::pow(1e4, -i / 64.0);
     }
     self_test();
+    npu_.finish();
+    prompt_npu_.finish();
     for (auto& l : layers_) l.in = l.out = l.gate = l.up = l.down = Rows();
+    head_ = Rows();
     reset();
   }
 
@@ -393,12 +515,29 @@ class Model {
     });
   }
 
+  // The output layer on the NPU has 4-bit weights. That is enough to find the best tokens: their logits are computed again with the
+  // 6-bit weights of the file.
+  void refine(const float* h, float* logits) const {
+    constexpr int kGroups = kVocab / kLanes;
+    alignas(64) float x[kDim];
+    float best[kGroups], sorted[kGroups];
+    rms_norm(h, norm_.data(), kDim, x);
+    for (int g = 0; g < kGroups; g++) best[g] = _mm512_reduce_max_ps(_mm512_loadu_ps(logits + g * kLanes));
+    std::copy_n(best, kGroups, sorted);
+    std::nth_element(sorted, sorted + kBest - 1, sorted + kGroups, std::greater<float>());
+    const float limit = sorted[kBest - 1];
+    for (int g = 0; g < kGroups; g++) {
+      if (best[g] < limit) continue;
+      for (int t = g * kLanes; t < (g + 1) * kLanes; t++)
+        if (logits[t] >= limit) logits[t] = dot6(table_ + size_t(t) * kRow6, x);
+    }
+  }
   void step(int token, float* logits) {
     require(position_ < context_, "context is full");
     require(token >= 0 && token < kVocab, "token out of range");
     const double begin = now();
     alignas(64) float h[kDim], x[kDim];
-    row6(table_ + size_t(token) * (kDim / 256) * 210, h);
+    row6(table_ + size_t(token) * kRow6, h);
     rms_norm(h, layers_[0].norm.data(), kDim, x);
     const Angles angles = rotation(position_);
     for (auto& run : runs_) {
@@ -409,8 +548,10 @@ class Model {
       times[1] += now() - start;
       receive(run, blocks, h);
       const Part& last = run.parts.back();
-      if (last.stage.six) {
-        if (logits) copy_rows(blocks + last.first_round * kCores, last.stage.rounds, logits);
+      if (run.shape == kLast) {
+        if (!logits) continue;
+        copy_rows(blocks + last.first_round * kCores, last.stage.rounds, logits);
+        refine(h, logits);
       } else {
         alignas(64) float y[7 * 512];
         copy_rows(blocks + last.first_round * kCores, 7, y);
@@ -418,10 +559,11 @@ class Model {
         Layer& l = layers_[last.layer];
         remember(l, y, position_, angles);
 #pragma omp parallel for schedule(static) if (position_ >= 256)
-        for (int head = 0; head < kHeads; head++) attend(l, y, position_, head, angles, x);
+        for (int kv = 0; kv < kKv; kv++) attend(l, y, position_, kv, angles, x);
         times[2] += now() - at;
       }
     }
+    npu_.finish();
     position_++;
     times[0] += now() - begin;
   }
@@ -431,6 +573,7 @@ class Model {
     require(count >= 0 && count <= context_ - position_, "context is full");
     for (int i = 0; i < count; i++) require(tokens[i] >= 0 && tokens[i] < kVocab, "token out of range");
     for (; count > 0; tokens += kTokens, count -= kTokens) batch(tokens, std::min(count, kTokens));
+    prompt_npu_.finish();
   }
 
   double times[3] = {}, test_error[kTests] = {};
@@ -544,8 +687,8 @@ class Model {
       Part head;
       head.stage.rounds = kVocab / 512;
       head.stage.sub = 1;
-      head.stage.round_chunks = kDim / 256;
-      head.stage.six = 1;
+      head.stage.round_chunks = kDim / 512;
+      head.stream[0] = &head_;
       run.parts.push_back(head);
     }
     const Shape& shape = shapes[run.shape];
@@ -560,7 +703,7 @@ class Model {
       rounds = p.blocks_at + s.blocks;
     }
     require(chunks == shape.chunks && rounds == shape.results, std::string("the stages do not match build.py: ") + shape.name);
-    run.weights = npu_.buffer(size_t(kCores) * shape.stride * kChunkBytes);
+    run.weights = npu_.buffer(kCores * stream_bytes(run.shape));
     run.data = run.weights.map<uint8_t*>();
 #pragma omp parallel for schedule(static)
     for (int core = 0; core < kCores; core++) fill(run, core);
@@ -577,7 +720,7 @@ class Model {
         for (int sub = 0; sub < s.sub; sub++)
           for (int c = 0; c < s.round_chunks; c++) {
             const size_t row = size_t(r * kCores + core) * kRows;
-            s.six ? pack6(table_, row, c, run.chunk(core, at++)) : pack4(*p.stream[sub], row, c, run.chunk(core, at++));
+            pack4(*p.stream[sub], row, c, run.chunk(core, at++));
           }
       for (int g = 0; g < s.groups; g++)
         for (int c = 0; c < s.group_chunks; c++) pack4(*p.plain, size_t(g * kCores + core) * kRows, c, run.chunk(core, at++));
@@ -754,7 +897,7 @@ class Model {
 #pragma omp parallel for schedule(static)
     for (int t = 0; t < kTokens; t++) {
       alignas(64) float row[kDim], normal[kDim];
-      row6(table_ + size_t(tokens[std::min(t, count - 1)]) * (kDim / 256) * 210, row);
+      row6(table_ + size_t(tokens[std::min(t, count - 1)]) * kRow6, row);
       rms_norm(row, layers_[0].norm.data(), kDim, normal);
       spread(row, t, h.data());
       spread(normal, t, x.data());
@@ -858,35 +1001,64 @@ class Model {
       std::memcpy(&l.values[(size_t(h) * context_ + position) * kHead], v + h * kHead, kHead * 4);
     }
   }
-  void attend(const Layer& l, const float* y, int position, int h, const Angles& angles, float* out) const {
+  // The query heads of one kv head: they read its keys and values together.
+  void attend(const Layer& l, const float* y, int position, int kv, const Angles& angles, float* out) const {
+    constexpr int kQueries = kHeads / kKv;
     const float* gate = y + kDim + 2 * kKv * kHead;
     const int first = l.sliding ? std::max(0, position + 1 - kWindow) : 0, n = position + 1 - first;
-    alignas(64) float q[kHead];
-    thread_local std::vector<float> score;
-    score.resize(size_t(n) + 16);
-    rms_norm(y + h * kHead, l.q_norm.data(), kHead, q);
-    rotate(q, angles.cos[l.sliding], angles.sin[l.sliding]);
-    const size_t base = (size_t(h / (kHeads / kKv)) * context_ + first) * kHead;
+    const size_t padded = (size_t(n) + 15) / 16 * 16, base = (size_t(kv) * context_ + first) * kHead;
     const float *keys = &l.keys[base], *values = &l.values[base];
-    float top = -INFINITY;
+    alignas(64) float q[kQueries][kHead], top[kQueries];
+    thread_local std::vector<float> scores;
+    scores.resize(padded * kQueries);
+    float* score[kQueries];
+    for (int j = 0; j < kQueries; j++) {
+      rms_norm(y + (kv * kQueries + j) * kHead, l.q_norm.data(), kHead, q[j]);
+      rotate(q[j], angles.cos[l.sliding], angles.sin[l.sliding]);
+      score[j] = &scores[j * padded];
+      top[j] = -INFINITY;
+    }
     for (int t = 0; t < n; t++) {
-      __m512 s = _mm512_setzero_ps();
-      for (int i = 0; i < kHead; i += 16) s = _mm512_fmadd_ps(_mm512_load_ps(q + i), _mm512_loadu_ps(keys + size_t(t) * kHead + i), s);
-      score[t] = _mm512_reduce_add_ps(s) * 0.0883883476f;  // 1 / sqrt(128)
-      top = std::max(top, score[t]);
+      const float* key = keys + size_t(t) * kHead;
+      __m512 s0 = _mm512_setzero_ps(), s1 = s0, s2 = s0, s3 = s0;
+      for (int i = 0; i < kHead; i += 16) {
+        const __m512 k = _mm512_loadu_ps(key + i);
+        s0 = _mm512_fmadd_ps(_mm512_load_ps(q[0] + i), k, s0);
+        s1 = _mm512_fmadd_ps(_mm512_load_ps(q[1] + i), k, s1);
+        s2 = _mm512_fmadd_ps(_mm512_load_ps(q[2] + i), k, s2);
+        s3 = _mm512_fmadd_ps(_mm512_load_ps(q[3] + i), k, s3);
+      }
+      const float s[kQueries] = {_mm512_reduce_add_ps(s0), _mm512_reduce_add_ps(s1), _mm512_reduce_add_ps(s2), _mm512_reduce_add_ps(s3)};
+      for (int j = 0; j < kQueries; j++) {
+        score[j][t] = s[j] * 0.0883883476f;  // 1 / sqrt(128)
+        top[j] = std::max(top[j], score[j][t]);
+      }
     }
-    float sum = 0;
-    for (int t = 0; t < n; t += 16) {
-      const __mmask16 m = n - t >= 16 ? 0xffff : (1u << (n - t)) - 1;
-      const __m512 e = _mm512_maskz_mov_ps(m, exp16(_mm512_sub_ps(_mm512_loadu_ps(&score[t]), _mm512_set1_ps(top))));
-      _mm512_storeu_ps(&score[t], e);
-      sum += _mm512_reduce_add_ps(e);
+    float sum[kQueries] = {};
+    for (int j = 0; j < kQueries; j++)
+      for (int t = 0; t < n; t += 16) {
+        const __mmask16 m = n - t >= 16 ? 0xffff : (1u << (n - t)) - 1;
+        const __m512 e = _mm512_maskz_mov_ps(m, exp16(_mm512_sub_ps(_mm512_loadu_ps(score[j] + t), _mm512_set1_ps(top[j]))));
+        _mm512_storeu_ps(score[j] + t, e);
+        sum[j] += _mm512_reduce_add_ps(e);
+      }
+    alignas(64) float r[kQueries][kHead] = {};
+    constexpr int kBlock = 32;  // positions whose values stay in the first cache
+    for (int block = 0; block < n; block += kBlock)
+      for (int j = 0; j < kQueries; j++) {
+        __m512 v[8];
+        for (int i = 0; i < 8; i++) v[i] = _mm512_load_ps(r[j] + i * 16);
+        for (int t = block; t < std::min(n, block + kBlock); t++) {
+          const __m512 w = _mm512_set1_ps(score[j][t]);
+          for (int i = 0; i < 8; i++) v[i] = _mm512_fmadd_ps(w, _mm512_loadu_ps(values + size_t(t) * kHead + i * 16), v[i]);
+        }
+        for (int i = 0; i < 8; i++) _mm512_store_ps(r[j] + i * 16, v[i]);
+      }
+    for (int j = 0; j < kQueries; j++) {
+      const int head = kv * kQueries + j;
+      const __m512 scale = _mm512_set1_ps(1.f / (sum[j] * (1.f + std::exp(-gate[head]))));
+      for (int i = 0; i < kHead; i += 16) _mm512_storeu_ps(out + head * kHead + i, _mm512_mul_ps(_mm512_load_ps(r[j] + i), scale));
     }
-    __m512 r[8] = {};
-    for (int t = 0; t < n; t++)
-      for (int i = 0; i < 8; i++) r[i] = _mm512_fmadd_ps(_mm512_set1_ps(score[t]), _mm512_loadu_ps(values + size_t(t) * kHead + i * 16), r[i]);
-    const __m512 scale = _mm512_set1_ps(1.f / (sum * (1.f + std::exp(-gate[h]))));
-    for (int i = 0; i < 8; i++) _mm512_storeu_ps(out + h * kHead + i * 16, _mm512_mul_ps(r[i], scale));
   }
 
   // The tokens from `position` on that attend to position p, as a mask of vector lanes.
@@ -999,7 +1171,7 @@ class Model {
     };
     reset();
     std::vector<float> h(kDim), got(kDim), y;
-    row6(table_ + (kDim / 256) * 210, h.data());
+    row6(table_ + kRow6, h.data());
     auto x = normal(h, layers_[0].norm);
     // The same token in the whole batch. The results of the first one are compared below. The states depend on no other token:
     // they are also compared for the first token of the second cores.
@@ -1062,13 +1234,13 @@ class Model {
     copy_rows(blocks + last.parts[4].blocks_at * kCores, 4, h.data());
     copy_rows(blocks + last.parts[5].first_round * kCores, last.parts[5].stage.rounds, logits.data());
     x = normal(h, norm_);
-    std::vector<float> row(kDim), want, have;
+    Rows some;
+    std::vector<float> have;
     for (int r = 0; r < kVocab; r += 61) {
-      row6(table_ + size_t(r) * (kDim / 256) * 210, row.data());
-      want.push_back(static_cast<float>(std::inner_product(row.begin(), row.end(), x.begin(), 0.0)));
+      some.push_back(head_[r]);
       have.push_back(logits[r]);
     }
-    compare(kTestHead, have.data(), want.data(), want.size());
+    compare(kTestHead, have.data(), product(some, x).data(), have.size());
     // Rounding x to bfloat16 gives about 0.003.
     for (double e : test_error) require(e < 1e-2, "NPU result differs from the reference: " + std::to_string(e));
   }
@@ -1078,6 +1250,7 @@ class Model {
   xrt::device device_;
   Npu npu_, prompt_npu_;
   const uint8_t* table_ = nullptr;
+  Rows head_;  // used while packing
   std::vector<float> norm_;
   Layer layers_[kLayers];
   Run runs_[kRuns];

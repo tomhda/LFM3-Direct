@@ -1,5 +1,6 @@
 """Compare the NPU engine with the official transformers layers (float32, same Q4_0 weights) at every position.
 
+The errors are those of all logits and of the 50 largest ones.
 The prompts are read once token by token and once in batches. The batches start with a detour from which the engine goes back.
 A context of 4,000 tokens is read 100 tokens at a time and compared after each part and for 40 generated tokens."""
 import gc, json, sys, time
@@ -15,7 +16,7 @@ from transformers.models.lfm3 import modeling_lfm3 as hf
 from transformers.models.lfm3.configuration_lfm3 import Lfm3Config
 from lfm3 import Engine
 
-STOP, EVERY, CONTEXT, PART = 124900, 8, 4000, 100
+STOP, EVERY, CONTEXT, PART, TOP = 124900, 8, 4000, 100, 50
 tok = Tokenizer.from_file(str(ROOT / "local/tokenizer.json"))
 chat = lambda s: f"<|startoftext|><|im_start|>user\n{s}<|im_end|>\n<|im_start|>assistant\n"
 table = "\n".join(f"品番{i:03d}: 在庫{(i * 37) % 91}個、単価{(i * 113) % 900 + 100}円" for i in range(1, 31))
@@ -103,10 +104,10 @@ def compare(runs):
     report = {}
     for name, (prompt, ids, tops, kept, batch) in runs.items():
         h = norm(states[name][0])
-        same, missed, errors, batch_missed, batch_errors = 0, [], [], [], []
+        same, missed, errors, batch_missed, batch_errors, top_errors = 0, [], [], [], [], []
         for i in range(0, len(ids), 64):
             y = h[i:i + 64] @ table.T
-            best = y.topk(2)
+            best = y.topk(TOP)
             for j in range(len(y)):
                 at = i + j
                 if tops and int(best.indices[j, 0]) == tops[at]:
@@ -119,12 +120,15 @@ def compare(runs):
                 if at in batch:
                     b = batch[at]
                     batch_errors.append(float(np.linalg.norm(b - d) / np.linalg.norm(d)))
+                    top = best.indices[j].numpy()
+                    top_errors.append(float(np.linalg.norm(b[top] - d[top]) / np.linalg.norm(d[top])))
                     if b.argmax() != d.argmax():
                         batch_missed.append((at, round(float(d.max() - d[b.argmax()]), 4)))
         single = dict(positions=len(ids), same=same, missed=missed, logits_l2=[float(np.median(errors)), max(errors)]) if tops else {}
         report[name] = dict(prompt=prompt, **single,
                             batch=dict(positions=len(batch), same=len(batch) - len(batch_missed), missed=batch_missed,
-                                       logits_l2=[float(np.median(batch_errors)), max(batch_errors)]))
+                                       logits_l2=[float(np.median(batch_errors)), max(batch_errors)],
+                                       top_l2=[float(np.median(top_errors)), max(top_errors)]))
         print(name, json.dumps(report[name]), flush=True)
     return report
 
