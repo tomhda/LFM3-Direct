@@ -19,12 +19,12 @@ OUT, WORK, XRT = ROOT / "build", ROOT / "build/npu", LOCAL / "xrt_sdk/xrt"
 XRT_SDK = ("https://github.com/Xilinx/XRT/releases/download/2.21.75/xrt_windows_sdk.zip",
            "ccc244c2c423588972ade76142cdc01049477aaa39a35be97e782b97eb7c5295")
 # graph, instruction stream, xclbin, arguments of the graph; engine.cpp checks the same numbers.
-# lfm3: chunks between cores, chunks per core, result rounds. prompt: pieces per pair, result groups per core.
+# lfm3: chunks between cores, chunks per core, result rounds of a token. prompt: pieces per pair, result groups per core.
 STREAMS = [
-    ("graph", "first", "lfm3", 524, 524, 65),
-    ("graph", "middle", None, 475, 475, 61),
-    ("graph", "last", None, 1447, 1447, 304),
-    ("graph", "last_no_head", None, 1447, 447, 54),
+    ("graph", "first", "lfm3", 526, 526, 65),
+    ("graph", "middle", None, 477, 477, 61),
+    ("graph", "last", None, 949, 949, 304),
+    ("graph", "last_no_head", None, 949, 449, 54),
     ("prompt_graph", "prompt_first", "prompt", 1052, 19),
     ("prompt_graph", "prompt_middle", None, 952, 15),
     ("prompt_graph", "prompt_last", None, 502, 8),

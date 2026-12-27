@@ -2,14 +2,15 @@
 #pragma once
 #include <stdint.h>
 
-// Every core receives one stream of 9,216-byte chunks:
-//   init (stage, residual), init (x), then for each stage its weights and, if it has one, a tail chunk.
+// Two sets of 16 cores compute two tokens that follow each other. The two cores with the same rows receive one stream of 9,216-byte chunks:
+//   for each token init (stage, residual) and init (x), then for each stage its weights and, if it has one, a tail chunk.
 constexpr int kCores = 16, kChunkBytes = 9216;
+constexpr int kSets = 2, kInitChunks = 2 * kSets;
 
 // One stage: optional streamed rounds, then a plain matrix product, then the tail.
 struct Stage {
   int32_t op;           // what the tail computes
-  int32_t rounds;       // streamed part: every round sends one block of 32 rows per core
+  int32_t rounds;       // streamed part
   int32_t sub;          // products per round
   int32_t round_chunks; // chunks per product
   int32_t groups;       // plain part: products of 32 rows
@@ -20,12 +21,13 @@ struct Stage {
   int32_t wide;         // plain part reads x from the 7,680 buffer
   int32_t tail;         // 1 if a tail chunk follows; a stage without one is the last of its run
   int32_t stages;       // init only
-  int32_t pad[4];
+  int32_t sends = 1;    // blocks of 32 rows that a core sends after each round. 2: the weights have 2 bits and the products 64 rows
+  int32_t pad[3];
 };
 enum { kNothing, kResidual, kShortConv };
 
-constexpr int kInitBody = 1024;                             // init chunk 0: residual; init chunk 1 starts with x
-constexpr int kTailSlot = 64;                               // tail: ring slot of this stage
+constexpr int kInitBody = 1024;                             // first init chunk: residual; the second one starts with x
+constexpr int kTailSlot = 64;                               // tail: ring slot of the first token
 constexpr int kTailPost = 128, kTailNorm = 1024;            // residual: 128 post norm weights, 2,048 norm weights
 constexpr int kTailConv = 1024, kTailState = 1024 + 3584;   // convolution: [7][128] weights, [7][128] states
 
