@@ -58,6 +58,7 @@ Prefill uses a second xclbin with 32 cores. Two vertically adjacent cores form a
 - A core keeps only its own rows of the residual stream and the current input of the product.
 - After every 512 columns, two stages of memory tiles join the inputs from the 16 pairs and broadcast them to the 16 cores that work on the same tokens.
 - Weights are stored in blocks of 32 rows × 256 columns (4,608 bytes) with 4-bit values and bfloat16 scales. The load instructions of the core expand the values to 8 bits. This layout takes 816 MB in addition to the decode weights.
+- Two batches of 32 tokens are processed concurrently, one NPU run apart. While the NPU computes one batch, the CPU computes the attention of the other. The results are bit-identical to processing one batch at a time.
 - The last token of a prompt runs through the decode path, which returns the logits.
 
 ## Context reuse
@@ -143,7 +144,7 @@ Medians of 4 rounds. The rounds with 3,500 tokens compare LFM3-Direct and FastFl
 - **LFM3-Direct** values are the time of `Engine.read()` and the rate of `Engine.step()`.
 - Windows execution speed throttling was disabled for all processes. The Windows power plan was Balanced on AC power.
 
-The prefill time of LFM3-Direct includes attention on the CPU, which grows with the square of the prompt length. With 2,048 tokens or more, FastFlowLM has the shorter prefill time.
+The prefill time of LFM3-Direct includes attention on the CPU, which grows with the square of the prompt length. With 2,048 tokens or more, FastFlowLM has a shorter prefill time than v0.1.0.
 
 ### Decode by context length
 

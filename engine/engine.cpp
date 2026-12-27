@@ -312,7 +312,7 @@ constexpr size_t stream_bytes(int shape) { return (size_t(shapes[shape].stride) 
 // One xclbin with its shapes. Buffers can be shared between two of them.
 class Npu {
  public:
-  Npu(xrt::device& device, const std::string& dir, const char* name, int first, int last) : device_(device) {
+  Npu(xrt::device& device, const std::string& dir, const char* name, int first, int last, int places = 1) : device_(device) {
     const xrt::xclbin bin(read_file(dir + "/" + name));
     context_ = xrt::hw_context(device_, device_.register_xclbin(bin));
     kernel_ = xrt::kernel(context_, bin.get_kernels().at(0).get_name());
@@ -325,25 +325,30 @@ class Npu {
       code_[i].sync(XCL_BO_SYNC_BO_TO_DEVICE);
       bytes = std::max(bytes, result_bytes(i));
     }
-    results_ = xrt::bo(device_, bytes, xrt::bo::flags::host_only, kernel_.group_id(4));
+    for (int i = 0; i < places; i++) results_[i] = xrt::bo(device_, bytes, xrt::bo::flags::host_only, kernel_.group_id(4));
   }
   xrt::bo buffer(size_t bytes) { return xrt::bo(device_, bytes, xrt::bo::flags::host_only, kernel_.group_id(3)); }
-  xrt::run prepare(int shape, const xrt::bo& weights) {
+  xrt::run prepare(int shape, const xrt::bo& weights, int place = 0) {
     xrt::run run(kernel_);
     run.set_arg(0, 3u);
     run.set_arg(1, code_[shape]);
     run.set_arg(2, words_[shape]);
     run.set_arg(3, weights);
-    run.set_arg(4, results_);
+    run.set_arg(4, results_[place]);
     return run;
   }
-  // The results stay valid until the next run. The driver reports the end of a run about 60 us after the last result has arrived, so
-  // the host fills the end of every result stream with marks, sleeps for the first part of a run and then waits until no mark is left.
+  // The host can work between start() and wait(). `place`: one of the buffers for results. They stay valid until the next run with the
+  // same place. The driver reports the end of a run about 60 us after the last result has arrived, so the host fills the end of every
+  // result stream with marks, sleeps for the first part of a run and then waits until no mark is left.
   // The report is collected during the next run or by finish(). In 21,000 runs no line arrived after the last one of its stream.
   // The marks must not be streaming stores: some stayed in the cache and later replaced results.
   // Single tokens: `sets` tells how many of the two result streams are of interest.
   template <class T> const T* execute(int shape, xrt::run& run, int sets = kSets) {
-    char* const data = results_.map<char*>();
+    start(shape, run, sets);
+    return wait<T>(shape, sets);
+  }
+  void start(int shape, xrt::run& run, int sets = kSets, int place = 0) {
+    char* const data = results_[place].map<char*>();
     const bool prompt = shape >= kPromptFirst;
     const size_t stream = result_bytes(shape) / (prompt ? kPairs : kSets), bytes = prompt ? result_bytes(shape) : stream * sets;
     const size_t watched = prompt ? 2 * kGroupBytes : kRoundBytes;
@@ -359,16 +364,24 @@ class Npu {
     running_ = run;
     last_ = &run;
     running_shape_ = shape;
-    const double started = now(), limit = started + 50;
+    started_ = now();
     try {
       collect(before_, before_shape_);
     } catch (...) {
       running_.wait(std::chrono::milliseconds(2000));  // the caller may change the weights after an error
       throw;
     }
-    if (usual_[shape] > kAwake) {
+  }
+  template <class T> const T* wait(int shape, int sets = kSets, int place = 0) {
+    char* const data = results_[place].map<char*>();
+    const bool prompt = shape >= kPromptFirst;
+    const size_t stream = result_bytes(shape) / (prompt ? kPairs : kSets), bytes = prompt ? result_bytes(shape) : stream * sets;
+    const size_t watched = prompt ? 2 * kGroupBytes : kRoundBytes;
+    const __m512i marks = _mm512_set1_epi32(kMark);
+    const double left = usual_[shape] - (now() - started_), limit = now() + 50;
+    if (left > kAwake) {
       LARGE_INTEGER due;  // in units of 100 ns from now
-      due.QuadPart = -static_cast<LONGLONG>((usual_[shape] - kAwake) * 1e4);
+      due.QuadPart = -static_cast<LONGLONG>((left - kAwake) * 1e4);
       if (timer_ && SetWaitableTimer(timer_.get(), &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(timer_.get(), 100);
     }
     const auto arrived = [&] {
@@ -383,10 +396,11 @@ class Npu {
       return true;
     };
     if (!arrived()) finish();  // the report decides
-    const double took = now() - started;
-    usual_[shape] = usual_[shape] == 0 ? took : std::min(took, usual_[shape] + 0.01);
-    results_.sync(XCL_BO_SYNC_BO_FROM_DEVICE, bytes, 0);
-    return results_.map<const T*>();
+    const double took = now() - started_;
+    if (usual_[shape] == 0 || left > 0.05)  // otherwise the host was late, and the time says nothing about the run
+      usual_[shape] = usual_[shape] == 0 ? took : std::min(took, usual_[shape] + 0.01);
+    results_[place].sync(XCL_BO_SYNC_BO_FROM_DEVICE, bytes, 0);
+    return results_[place].map<const T*>();
   }
   void finish() {
     last_ = nullptr;
@@ -425,7 +439,8 @@ class Npu {
   xrt::device& device_;
   xrt::hw_context context_;
   xrt::kernel kernel_;
-  xrt::bo code_[kShapes], results_;
+  xrt::bo code_[kShapes], results_[2];
+  double started_ = 0;  // ms
   uint32_t words_[kShapes] = {};
 };
 
@@ -457,7 +472,7 @@ struct PromptRun {  // the same stages for a batch of tokens
   std::vector<int> states;  // for each convolution, the first of its 4 tail pieces; they are kStateStride apart
   xrt::bo weights;
   uint8_t* data = nullptr;
-  xrt::run run;
+  xrt::run run, other;  // the same with the second place for the results
   size_t offset(int pair, int index) const { return (size_t(pair) * shapes[shape].stride + index) * kPieceBytes; }
 };
 constexpr int kStateStride = 3 * 8 + 1;
@@ -469,7 +484,7 @@ struct Angles {
 class Model {
  public:
   Model(const std::string& path, const std::string& kernels, int context, int threads) : context_(context), file_(path), device_(0),
-        npu_(device_, kernels, "lfm3.xclbin", kFirst, kLastNoHead), prompt_npu_(device_, kernels, "prompt.xclbin", kPromptFirst, kPromptLast) {
+        npu_(device_, kernels, "lfm3.xclbin", kFirst, kLastNoHead), prompt_npu_(device_, kernels, "prompt.xclbin", kPromptFirst, kPromptLast, 2) {
     omp_set_num_threads(threads);
     // Without this, Windows moves the threads of a process in the background to the slower cores.
     PROCESS_POWER_THROTTLING_STATE power{PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0};
@@ -621,7 +636,7 @@ class Model {
     require(count >= 0 && count <= context_ - position_, "context is full");
     for (int i = 0; i < count; i++) require(tokens[i] >= 0 && tokens[i] < kVocab, "token out of range");
     second_ = nullptr;
-    for (; count > 0; tokens += kTokens, count -= kTokens) batch(tokens, std::min(count, kTokens));
+    batches(tokens, count);
     prompt_npu_.finish();
   }
 
@@ -818,6 +833,7 @@ class Model {
     require(at == shapes[run.shape].chunks, std::string("the steps do not match build.py: ") + shapes[run.shape].name);
     run.weights.sync(XCL_BO_SYNC_BO_TO_DEVICE);
     run.run = prompt_npu_.prepare(run.shape, run.weights);
+    run.other = prompt_npu_.prepare(run.shape, run.weights, 1);
   }
   // The pieces of a step for one pair of cores, in the order of npu/prompt.cc. Returns the position behind them.
   int fill_prompt(const PromptRun& run, const Part& p, int pair, int at) const {
@@ -945,8 +961,16 @@ class Model {
     return groups + (size_t(pair * shapes[shape].results + group) * 2 + token / kCoreTokens) * kGroupFloats;
   }
 
-  // Run the steps up to the next attention. h and x are ordered like the output of spread().
-  const float* execute_prompt(PromptRun& run, const float* h, const float* x) {
+  struct Lane {  // a batch on its way through the layers
+    const int* tokens = nullptr;
+    int count = 0, position = 0, run = 0;
+    bool active = false, done = false;  // done: the NPU has finished `run`
+    const float* groups = nullptr;
+    Angles angles[kTokens];
+    std::vector<float> h = std::vector<float>(kDim * kTokens), x = h, out = h, y = std::vector<float>(7 * 512 * kTokens);
+  };
+  // h and x are ordered like the output of spread().
+  void give_inputs(PromptRun& run, const float* h, const float* x) {
     for (int pair = 0; pair < kPairs; pair++) {
       const size_t at = run.offset(pair, 0);
       std::memcpy(run.data + at, &run.steps, sizeof(Steps));
@@ -954,89 +978,126 @@ class Model {
         std::memcpy(run.data + at + size_t(i) * kPieceBytes + kInitGroups, (i < 4 ? h : x) + size_t(pair * 4 + i % 4) * 2 * kGroupFloats, 2 * kGroupBytes);
       run.weights.sync(XCL_BO_SYNC_BO_TO_DEVICE, size_t(kInitPieces) * kPieceBytes, at);
     }
-    const double start = now();
-    const float* groups = prompt_npu_.execute<float>(run.shape, run.run);
-    times[1] += now() - start;
-    return groups;
   }
-  void batch(const int* tokens, int count) {
-    const double begin = now();
-    std::vector<float> &h = batch_h_, &x = batch_x_, &y = batch_y_;
-    Angles angles[kTokens];
+  // Everything that the next run of the batch needs from the host
+  void prepare(Lane& lane) {
+    Run& single = runs_[lane.run];
+    PromptRun& run = prompt_runs_[lane.run];
+    size_t convolution = 0;
+    for (auto& p : single.parts)
+      if (p.stage.op == kShortConv && convolution < run.states.size()) load_states(single, p, run, run.states[convolution++], lane.position);
+    give_inputs(run, lane.h.data(), lane.x.data());
+  }
+  void embed(Lane& lane) {
 #pragma omp parallel for schedule(static)
     for (int t = 0; t < kTokens; t++) {
       alignas(64) float row[kDim], normal[kDim];
-      row6(table_ + size_t(tokens[std::min(t, count - 1)]) * kRow6, row);
+      row6(table_ + size_t(lane.tokens[std::min(t, lane.count - 1)]) * kRow6, row);
       rms_norm(row, layers_[0].norm.data(), kDim, normal);
-      spread(row, t, h.data());
-      spread(normal, t, x.data());
-      angles[t] = rotation(position_ + t);
+      spread(row, t, lane.h.data());
+      spread(normal, t, lane.x.data());
+      lane.angles[t] = rotation(lane.position + t);
     }
-    for (int i = 0; i < kRuns; i++) {
-      Run& single = runs_[i];
-      PromptRun& run = prompt_runs_[i];
-      size_t convolution = 0;
-      for (auto& p : single.parts)
-        if (p.stage.op == kShortConv && convolution < run.states.size()) load_states(single, p, run, run.states[convolution++]);
-      const float* groups = execute_prompt(run, h.data(), x.data());
-      int at = 0;
-      for (auto& p : single.parts)
-        if (p.stage.op == kShortConv) {
-          remember_states(single, p, groups, run.shape, at, count);
-          at += 4;
-        }
-      if (run.shape == kPromptLast) break;
-      const double start = now();
-      Layer& l = layers_[single.parts.back().layer];
-#pragma omp parallel
-      {
-#pragma omp for schedule(static)
-        for (int t = 0; t < count; t++) {
-          float* values = &y[size_t(t) * 7 * 512];
-          for (int r = 0; r < 7; r++)
-            for (int pair = 0; pair < kPairs; pair++) {
-              const float* g = result(groups, run.shape, pair, at + r, t);
-              for (int e = 0; e < 4; e++) std::memcpy(values + (r * kPairs + pair) * kRows + e * 8, g + unit(t, e), 32);
-            }
-          remember(l, values, position_ + t, angles[t]);
-        }
-#pragma omp for schedule(static)
-        for (int pair = 0; pair < kPairs; pair++)
-          for (int core = 0; core < 2; core++)
-            for (int g = 0; g < 4; g++)
-              std::memcpy(&h[(size_t(pair * 2 + core) * 4 + g) * kGroupFloats], result(groups, run.shape, pair, at + 7 + g, core * kCoreTokens), kGroupBytes);
-#pragma omp for schedule(dynamic)
-        for (int job = 0; job < kTokens / kLanes * (kHeads / 2); job++) {
-          const int first = job / (kHeads / 2) * kLanes;
-          if (first < count)
-            attend_batch(l, &y[size_t(first) * 7 * 512], position_ + first, std::min(count - first, kLanes), job % (kHeads / 2) * 2, angles + first, &batch_out_[size_t(first) * kDim]);
-        }
-#pragma omp for schedule(static)
-        for (int t = 0; t < count; t++) spread(&batch_out_[size_t(t) * kDim], t, x.data());
+  }
+  // The work of the host behind a run: keep the states, compute the attention. Returns false behind the last layer.
+  bool host_part(Lane& lane) {
+    Run& single = runs_[lane.run];
+    PromptRun& run = prompt_runs_[lane.run];
+    int at = 0;
+    for (auto& p : single.parts)
+      if (p.stage.op == kShortConv) {
+        remember_states(single, p, lane.groups, run.shape, at, lane.count, lane.position);
+        at += 4;
       }
-      times[2] += now() - start;
+    if (run.shape == kPromptLast) return false;
+    attention(layers_[single.parts.back().layer], run.shape, at, lane);
+    return true;
+  }
+  // Two batches at a time. The second one is one run behind the first one, and their runs alternate: while the NPU computes for one
+  // batch, the host computes the attention of the other one and writes the inputs of its next run. Both batches use the same buffers for
+  // the inputs. That is safe: the NPU never computes the run whose inputs are being written.
+  void batches(const int* tokens, int count) {
+    const double begin = now();
+    int position = position_;
+    const auto next = [&](Lane& lane) {
+      lane.active = count > 0;
+      if (!lane.active) return;
+      lane.tokens = tokens, lane.count = std::min(count, kTokens), lane.position = position, lane.run = 0;
+      tokens += lane.count, count -= lane.count, position += lane.count;
+      embed(lane), prepare(lane);
+    };
+    lanes_[0].done = lanes_[1].done = lanes_[1].active = false;
+    next(lanes_[0]);
+    for (int turn = 0; lanes_[0].active || lanes_[1].active; turn ^= 1) {
+      Lane &lane = lanes_[turn], &other = lanes_[turn ^ 1];
+      const int shape = lane.active ? prompt_runs_[lane.run].shape : 0;
+      if (lane.active) prompt_npu_.start(shape, turn ? prompt_runs_[lane.run].other : prompt_runs_[lane.run].run, kSets, turn);
+      if (other.done) {
+        other.done = false;
+        if (host_part(other)) other.run++, prepare(other);
+        else other.active = false;
+      }
+      if (!other.active && (!lane.active || lane.run > 0)) next(other);
+      if (!lane.active) continue;
+      const double start = now();
+      lane.groups = prompt_npu_.wait<float>(shape, kSets, turn);
+      lane.done = true;
+      times[1] += now() - start;
     }
-    position_ += count;
+    position_ = position;
     times[0] += now() - begin;
   }
+  // The attention of a layer. `at`: the first group of its inputs in the results. h and x become the inputs of the next run.
+  void attention(Layer& l, int shape, int at, Lane& lane) {
+    const double start = now();
+    const int count = lane.count;
+#pragma omp parallel
+    {
+#pragma omp for schedule(static)
+      for (int t = 0; t < count; t++) {
+        float* values = &lane.y[size_t(t) * 7 * 512];
+        for (int r = 0; r < 7; r++)
+          for (int pair = 0; pair < kPairs; pair++) {
+            const float* g = result(lane.groups, shape, pair, at + r, t);
+            for (int e = 0; e < 4; e++) std::memcpy(values + (r * kPairs + pair) * kRows + e * 8, g + unit(t, e), 32);
+          }
+        remember(l, values, lane.position + t, lane.angles[t]);
+      }
+#pragma omp for schedule(static)
+      for (int pair = 0; pair < kPairs; pair++)
+        for (int core = 0; core < 2; core++)
+          for (int g = 0; g < 4; g++)
+            std::memcpy(&lane.h[(size_t(pair * 2 + core) * 4 + g) * kGroupFloats], result(lane.groups, shape, pair, at + 7 + g, core * kCoreTokens), kGroupBytes);
+#pragma omp for schedule(dynamic)
+      for (int job = 0; job < kTokens / kLanes * (kHeads / 2); job++) {
+        const int first = job / (kHeads / 2) * kLanes;
+        if (first < count)
+          attend_batch(l, &lane.y[size_t(first) * 7 * 512], lane.position + first, std::min(count - first, kLanes), job % (kHeads / 2) * 2, lane.angles + first,
+                       &lane.out[size_t(first) * kDim]);
+      }
+#pragma omp for schedule(static)
+      for (int t = 0; t < count; t++) spread(&lane.out[size_t(t) * kDim], t, lane.x.data());
+    }
+    times[2] += now() - start;
+  }
   // The last 6 convolution states before the batch, from the ring of the single token.
-  void load_states(const Run& single, const Part& part, PromptRun& run, int piece) {
+  void load_states(const Run& single, const Part& part, PromptRun& run, int piece, int position) {
     for (int pair = 0; pair < kPairs; pair++) {
       const auto* ring = reinterpret_cast<const float*>(single.chunk(pair, part.tail_chunk) + kTailState);
       for (int r = 0; r < 4; r++) {
         const size_t at = run.offset(pair, piece + r * kStateStride);
         auto* tail = reinterpret_cast<ConvolutionTail*>(run.data + at);
-        for (int k = 0; k < kConv - 1; k++) std::memcpy(tail->state[k], ring + (position_ + 1 + k) % kConv * 128 + r * kRows, kRows * 4);
+        for (int k = 0; k < kConv - 1; k++) std::memcpy(tail->state[k], ring + (position + 1 + k) % kConv * 128 + r * kRows, kRows * 4);
         run.weights.sync(XCL_BO_SYNC_BO_TO_DEVICE, sizeof tail->state, at + offsetof(ConvolutionTail, state));
       }
     }
   }
   // Keep the convolution states of the last 6 tokens.
-  void remember_states(Run& run, const Part& part, const float* groups, int shape, int group, int count) {
+  void remember_states(Run& run, const Part& part, const float* groups, int shape, int group, int count, int position) {
     for (int c = 0; c < kPairs; c++) {
       auto* ring = reinterpret_cast<float*>(run.chunk(c, part.tail_chunk) + kTailState);
       for (int t = std::max(0, count - (kConv - 1)); t < count; t++)
-        for (int e = 0; e < 16; e++) std::memcpy(ring + (position_ + t) % kConv * 128 + e * 8, result(groups, shape, c, group + e / 4, t) + unit(t, e % 4), 32);
+        for (int e = 0; e < 16; e++) std::memcpy(ring + (position + t) % kConv * 128 + e * 8, result(groups, shape, c, group + e / 4, t) + unit(t, e % 4), 32);
       flush(ring, kRingFloats * 4);
     }
   }
@@ -1262,10 +1323,11 @@ class Model {
     // The same token in the whole batch. The results of the first one are compared below. The states depend on no other token:
     // they are also compared for the first token of the second cores.
     for (int t = 0; t < kTokens; t++) {
-      spread(h.data(), t, batch_h_.data());
-      spread(x.data(), t, batch_x_.data());
+      spread(h.data(), t, lanes_[0].h.data());
+      spread(x.data(), t, lanes_[0].x.data());
     }
-    const float* groups = execute_prompt(prompt_runs_[0], batch_h_.data(), batch_x_.data());
+    give_inputs(prompt_runs_[0], lanes_[0].h.data(), lanes_[0].x.data());
+    const float* groups = prompt_npu_.execute<float>(kPromptFirst, prompt_runs_[0].run);
     int group = 0;
     const auto compare_prompt = [&](const std::vector<float>& want, int token) {
       const int count = static_cast<int>((want.size() + 511) / 512);
@@ -1367,7 +1429,7 @@ class Model {
   Run runs_[kRuns];
   PromptRun prompt_runs_[kRuns];
   double inv_freq_[2][64];
-  std::vector<float> batch_h_ = std::vector<float>(kDim * kTokens), batch_x_ = batch_h_, batch_out_ = batch_h_, batch_y_ = std::vector<float>(7 * 512 * kTokens);
+  Lane lanes_[2];
 };
 
 thread_local std::string error;
