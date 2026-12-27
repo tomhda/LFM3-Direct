@@ -348,6 +348,7 @@ class Npu {
     const size_t stream = result_bytes(shape) / (prompt ? kPairs : kSets), bytes = prompt ? result_bytes(shape) : stream * sets;
     const size_t watched = prompt ? 2 * kGroupBytes : kRoundBytes;
     const __m512i marks = _mm512_set1_epi32(kMark);
+    require(!failed_, "an NPU run failed before: open the engine again");
     if (last_ == &run) finish();  // it cannot start again before
     for (size_t end = stream; end <= bytes; end += stream)
       for (size_t at = end - watched; at < end; at += 64) _mm512_store_si512(data + at, marks), _mm_clflushopt(data + at);
@@ -404,8 +405,10 @@ class Npu {
   static constexpr int kMark = 0x7fdeadbe;  // a NaN that no result contains
   void collect(xrt::run& run, int shape) {
     if (!run) return;
+    failed_ = true;  // also if wait() throws. The run may still use the buffers then
     const auto state = run.wait(std::chrono::milliseconds(2000));
     require(state == ERT_CMD_STATE_COMPLETED, std::string("NPU run failed: ") + shapes[shape].name + " state " + std::to_string(state));
+    failed_ = false;
     run = {};
   }
 
@@ -418,6 +421,7 @@ class Npu {
   xrt::run running_, before_;            // the runs whose end the driver has not reported yet
   const xrt::run* last_ = nullptr;       // the same one, as its owner knows it
   int running_shape_ = 0, before_shape_ = 0;
+  bool failed_ = false;
   xrt::device& device_;
   xrt::hw_context context_;
   xrt::kernel kernel_;
@@ -553,20 +557,22 @@ class Model {
   void step(const int* tokens, int count, float* logits) {
     require(count >= 1 && count <= kSets, "one or two tokens");
     require(position_ + count <= context_, "context is full");
+    for (int s = 0; s < count; s++) require(tokens[s] >= 0 && tokens[s] < kVocab, "token out of range");
     const double begin = now();
     second_ = nullptr;
-    alignas(64) float h[kSets][kDim], x[kSets][kDim], y[kSets][7 * 512];
+    const Block* second = nullptr;
+    constexpr int kInputs = 7 * 512;  // queries, keys, values and gates
+    alignas(64) float h[kSets][kDim], x[kSets * kDim], y[kSets * kInputs];
     Angles angles[kSets];
     for (int s = 0; s < count; s++) {
-      require(tokens[s] >= 0 && tokens[s] < kVocab, "token out of range");
       row6(table_ + size_t(tokens[s]) * kRow6, h[s]);
-      rms_norm(h[s], layers_[0].norm.data(), kDim, x[s]);
+      rms_norm(h[s], layers_[0].norm.data(), kDim, x + s * kDim);
       angles[s] = rotation(position_ + s);
     }
     for (auto& run : runs_) {
       const bool no_head = run.shape == kLast && !logits;
       const int shape = no_head ? kLastNoHead : run.shape;
-      for (int s = 0; s < count; s++) send(run, s, h[s], x[s], static_cast<int>(run.parts.size()) - no_head);
+      for (int s = 0; s < count; s++) send(run, s, h[s], x + s * kDim, static_cast<int>(run.parts.size()) - no_head);
       const double start = now();
       const Block* results = npu_.execute<Block>(shape, no_head ? run.short_run : run.run, count);
       times[1] += now() - start;
@@ -575,25 +581,26 @@ class Model {
         const Block* blocks = results + size_t(s) * shapes[shape].results * kCores;
         receive(run, position_ + s, blocks, h[s]);
         if (run.shape != kLast) {
-          copy_rows(blocks + last.first_round * kCores, 7, y[s]);
+          copy_rows(blocks + last.first_round * kCores, 7, y + s * kInputs);
         } else if (logits && s == 0) {
           copy_rows(blocks + last.first_round * kCores, kVocab / 512, logits);
           refine(h[s], logits);
         } else if (logits) {
-          second_ = blocks + last.first_round * kCores;
+          second = blocks + last.first_round * kCores;
           std::copy_n(h[s], kDim, second_h_);
         }
       }
       if (run.shape == kLast) continue;
       const double at = now();
       Layer& l = layers_[last.layer];
-      for (int s = 0; s < count; s++) remember(l, y[s], position_ + s, angles[s]);
+      for (int s = 0; s < count; s++) remember(l, y + s * kInputs, position_ + s, angles[s]);
 #pragma omp parallel for schedule(static) if (position_ * count >= 256)
-      for (int kv = 0; kv < kKv; kv++) attend(l, y[0], position_, count, kv, angles, x[0]);
+      for (int kv = 0; kv < kKv; kv++) attend(l, y, position_, count, kv, angles, x);
       times[2] += now() - at;
     }
     npu_.finish();
     position_ += count;
+    second_ = second;
     times[0] += now() - begin;
   }
   // The logits of the second token of the last step. They are still in the results of the NPU.
@@ -611,9 +618,9 @@ class Model {
 
   // Read `count` tokens without computing logits.
   void prompt(const int* tokens, int count) {
-    second_ = nullptr;
     require(count >= 0 && count <= context_ - position_, "context is full");
     for (int i = 0; i < count; i++) require(tokens[i] >= 0 && tokens[i] < kVocab, "token out of range");
+    second_ = nullptr;
     for (; count > 0; tokens += kTokens, count -= kTokens) batch(tokens, std::min(count, kTokens));
     prompt_npu_.finish();
   }

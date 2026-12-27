@@ -9,6 +9,14 @@ TESTS = ("conv_in", "conv_out", "ffn", "attn_in", "head", "prompt")
 VOCAB = 128000
 
 
+def token_ids(tokens):
+    """The tokens as an array for the engine."""
+    ids = np.asarray(tokens)
+    if ids.ndim != 1 or not len(ids) or ids.dtype.kind not in "iu" or ids.min() < 0 or ids.max() >= VOCAB:
+        raise ValueError(f"expected at least one token, with numbers from 0 to {VOCAB - 1}")
+    return np.ascontiguousarray(ids, np.int32)
+
+
 class Drafts:
     """Guesses the next token: the one that came the last time after the same 3, 2 or 1 tokens."""
     LONGEST, LIMIT = 3, 500_000  # tokens to compare, entries
@@ -45,6 +53,8 @@ class Drafts:
 
 
 class Engine:
+    """One conversation. Use it from one thread at a time."""
+
     # Idle OpenMP threads must sleep: spinning slows the NPU runs.
     os.environ.setdefault("OMP_WAIT_POLICY", "passive")
 
@@ -53,6 +63,8 @@ class Engine:
             d = self.dll = c.CDLL(str(ROOT / "build/engine.dll"))
         except OSError as e:
             raise RuntimeError("cannot load engine.dll. It needs the NPU driver and the Microsoft Visual C++ Redistributable (x64)") from e
+        if not hasattr(d, "lfm3_second"):
+            raise RuntimeError("the files in build/ belong to another version: python build.py")
         d.lfm3_error.restype = c.c_char_p
         d.lfm3_open.restype = c.c_void_p
         d.lfm3_open.argtypes = [c.c_char_p, c.c_char_p, c.c_int, c.c_int]
@@ -79,6 +91,8 @@ class Engine:
         self.dll.lfm3_reset(self.handle)
         self.tokens, self.saved, self.reused = [], 0, 0  # what the context holds, the position of `states`, see read()
         self.draft, self.learned = None, 0  # the guess that the NPU has computed, how many of `tokens` the guesses know
+        if self.drafts:
+            self.drafts.last = None
 
     def _check(self, failed):
         if failed:
@@ -91,15 +105,18 @@ class Engine:
 
         A beginning that the context already holds is not read again. If the context continues differently,
         it goes back to the end of the previous read(), or to the start."""
+        tokens = token_ids(tokens).tolist()
         self._drop()
         same = 0
         while same < min(len(self.tokens), len(tokens) - 1) and self.tokens[same] == tokens[same]:
             same += 1
         if same < len(self.tokens):
-            if self.saved <= same:
+            if 0 < self.saved <= same:
                 self._check(self.dll.lfm3_restore(self.handle, self.saved, self.states.ctypes.data))
                 del self.tokens[self.saved:]
                 self.learned = min(self.learned, self.saved)
+                if self.drafts:
+                    self.drafts.last = None
             else:
                 self.reset()
         self.reused = len(self.tokens)
@@ -110,8 +127,10 @@ class Engine:
 
     def prompt(self, tokens):
         """Append all tokens, 32 at a time, and return the logits of the last one."""
+        ids = token_ids(tokens)
         self._drop()
-        ids = np.asarray(tokens, np.int32)
+        if self.drafts:
+            self.drafts.check(int(ids[0]))
         self._check(self.dll.lfm3_prompt(self.handle, ids.ctypes.data, len(ids) - 1))
         self.tokens += ids[:-1].tolist()
         return self.step(ids[-1])
@@ -121,7 +140,7 @@ class Engine:
 
         The NPU computes a guess for the token after it at the same time. If the next call has this token, its logits are
         there already. The guesses change the speed only: the logits are the same bit for bit."""
-        token = int(token)
+        token = int(token_ids([token])[0])
         if self.drafts:
             self.drafts.check(token)
         if self.draft == token:

@@ -1,4 +1,4 @@
-"""Steps with two tokens must give the logits of single steps bit for bit, also after a wrong draft."""
+"""Steps with two tokens must give the logits of single steps bit for bit, also after a wrong draft. Earlier calls must not change later results."""
 import sys
 from pathlib import Path
 
@@ -33,4 +33,24 @@ for start in START:
     print(f"position {start}: {equal} of {len(single)} logits equal, {engine.steps} steps for {COUNT} tokens", flush=True)
     if equal != len(single):
         raise SystemExit("steps with two tokens differ")
+
+engine.drafts = Drafts()
+engine.reset()
+want = engine.read(ids[:9]).copy()
+engine.reset()
+engine.step(ids[20])  # a step without a saved state before the next read
+again = [engine.read(ids[:9]).copy()]
+engine.reset()
+again.append(engine.read(np.repeat(np.array(ids[:9], np.int32), 2)[::2]).copy())  # an array with gaps
+for wrong in (-1, 128000, 2**40):
+    try:
+        engine.step(wrong)
+        raise SystemExit(f"token {wrong} was accepted")
+    except ValueError:
+        pass
+engine.reset()
+again.append(engine.read(ids[:9]).copy())
+if not all(np.array_equal(want, y) for y in again):
+    raise SystemExit("earlier calls change the result")
+print("earlier calls: no effect")
 engine.close()
