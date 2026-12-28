@@ -20,6 +20,7 @@ XRT_SDK = ("https://github.com/Xilinx/XRT/releases/download/2.21.75/xrt_windows_
            "ccc244c2c423588972ade76142cdc01049477aaa39a35be97e782b97eb7c5295")
 # graph, instruction stream, xclbin, arguments of the graph; engine.cpp checks the same numbers.
 # lfm3: chunks between cores, chunks per core, result rounds of a token. prompt: pieces per pair, result groups per core.
+# prefill: the step, chunks of 128 tokens, then the passes of a product or marks for the lengths of the keys.
 STREAMS = [
     ("graph", "first", "lfm3", 526, 526, 65),
     ("graph", "middle", None, 477, 477, 61),
@@ -28,6 +29,18 @@ STREAMS = [
     ("prompt_graph", "prompt_first", "prompt", 1052, 19),
     ("prompt_graph", "prompt_middle", None, 952, 15),
     ("prompt_graph", "prompt_last", None, 502, 8),
+    ("prompt_graph", "follow_last", None, 896, 8),
+    ("prompt_graph", "follow_head", None, 680, 88),
+    ("prefill_graph", "prefill_convolution", "prefill", "product", 1, 6),
+    ("prefill_graph", "prefill_queries", None, "product", 1, 4),
+    ("prefill_graph", "prefill_output", None, "product", 1, 2),
+    ("prefill_graph", "prefill_attention", None, "attention", 1, 101),
+    ("prefill_graph", "prefill_feed_forward", None, "feed_forward", 1),
+    ("prefill_graph", "prefill_convolution2", None, "product", 2, 6),
+    ("prefill_graph", "prefill_queries2", None, "product", 2, 4),
+    ("prefill_graph", "prefill_output2", None, "product", 2, 2),
+    ("prefill_graph", "prefill_attention2", None, "attention", 2, 101, 107),
+    ("prefill_graph", "prefill_feed_forward2", None, "feed_forward", 2),
 ]
 
 
@@ -57,6 +70,7 @@ def npu():
     peano = mlir_aie.parent / "llvm-aie"
     WORK.mkdir(parents=True, exist_ok=True)
     run(sys.executable, ROOT / "npu/product.py", WORK / "product.s")
+    run(sys.executable, ROOT / "npu/prefill_product.py", WORK / "prefill.s")
 
     def kernel(name):
         # The macro skips the part of the AIE API that needs the headers of Vitis.
@@ -71,7 +85,7 @@ def npu():
             "--get-npu-insts", f"--npu-insts-name={OUT / name}.bin", f"{name}.mlir", cwd=WORK)
 
     with ThreadPoolExecutor(2) as pool:
-        list(pool.map(kernel, ("lfm3", "prompt")))
+        list(pool.map(kernel, ("lfm3", "prompt", "prefill")))
         list(pool.map(lambda s: stream(*s), STREAMS))
 
 

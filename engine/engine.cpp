@@ -1,6 +1,7 @@
 // LFM3-1.7B decoder. A token takes 12 NPU runs; every run goes from one attention to the next.
 // The cores compute all matrix products, norms, SiLU, short convolutions and the output head (npu/lfm3.cc).
-// The host computes attention between two runs. A prompt takes the same runs for 32 tokens at once (npu/prompt.cc).
+// The host computes attention between two runs. A short prompt takes the same runs for 32 tokens at once (npu/prompt.cc), and so do guesses
+// that follow() checks. For longer prompts, the NPU also computes the attention (prefill.h).
 #define NOMINMAX
 #include <windows.h>
 #include <immintrin.h>
@@ -297,16 +298,19 @@ void pack_piece(const Rows& rows, size_t first, int column, uint8_t* out) {
 }
 
 // ---------------------------------------------------------------- NPU
-enum { kFirst, kMiddle, kLast, kLastNoHead, kPromptFirst, kPromptMiddle, kPromptLast, kShapes };
+enum { kFirst, kMiddle, kLast, kLastNoHead, kPromptFirst, kPromptMiddle, kPromptLast, kFollowLast, kFollowHead, kShapes };
 struct Shape {
   const char* name;
   int stride, chunks, results;  // the same table is in build.py. Prompts: pieces per pair of cores, groups per core
 };
 constexpr Shape shapes[kShapes] = {{"first", 526, 526, 65}, {"middle", 477, 477, 61}, {"last", 949, 949, 304}, {"last_no_head", 949, 449, 54},
-                                   {"prompt_first", 1052, 1052, 19}, {"prompt_middle", 952, 952, 15}, {"prompt_last", 502, 502, 8}};
+                                   {"prompt_first", 1052, 1052, 19}, {"prompt_middle", 952, 952, 15}, {"prompt_last", 502, 502, 8},
+                                   {"follow_last", 896, 896, 8}, {"follow_head", 680, 680, 88}};
 constexpr size_t result_bytes(int shape) { return size_t(shapes[shape].results) * (shape < kPromptFirst ? kSets * kRoundBytes : 2 * kPairs * kGroupBytes); }
 // The streams of the cores start at multiples of 512 KB, as in graph.py. The NPU reads them about 3% faster than streams that follow each other.
 constexpr size_t kStreamAlign = 512 << 10;
+// The output layer for 32 tokens: 3 runs of 12 attention steps, each with 7 * 512 rows
+constexpr int kHeadRuns = 3, kHeadSteps = 12, kHeadGroups = 7 * kHeadSteps;
 constexpr size_t stream_bytes(int shape) { return (size_t(shapes[shape].stride) * kChunkBytes + kStreamAlign - 1) / kStreamAlign * kStreamAlign; }
 
 // One xclbin with its shapes. Buffers can be shared between two of them.
@@ -439,7 +443,7 @@ class Npu {
   xrt::device& device_;
   xrt::hw_context context_;
   xrt::kernel kernel_;
-  xrt::bo code_[kShapes], results_[2];
+  xrt::bo code_[kShapes], results_[3];
   double started_ = 0;  // ms
   uint32_t words_[kShapes] = {};
 };
@@ -476,15 +480,24 @@ struct PromptRun {  // the same stages for a batch of tokens
   size_t offset(int pair, int index) const { return (size_t(pair) * shapes[shape].stride + index) * kPieceBytes; }
 };
 constexpr int kStateStride = 3 * 8 + 1;
-enum { kTestConvIn, kTestConvOut, kTestFfn, kTestAttnIn, kTestHead, kTestPrompt, kTests };
+enum { kTestConvIn, kTestConvOut, kTestFfn, kTestAttnIn, kTestHead, kTestPrompt, kTestPrefill, kTests };
 struct Angles {
   float cos[2][64], sin[2][64];
 };
+void rotate(float* v, const float* cos, const float* sin) {
+  for (int i = 0; i < 64; i += 16) {
+    const __m512 a = _mm512_loadu_ps(v + i), b = _mm512_loadu_ps(v + 64 + i);
+    const __m512 c = _mm512_loadu_ps(cos + i), d = _mm512_loadu_ps(sin + i);
+    _mm512_storeu_ps(v + i, _mm512_fmsub_ps(a, c, _mm512_mul_ps(b, d)));
+    _mm512_storeu_ps(v + 64 + i, _mm512_fmadd_ps(b, c, _mm512_mul_ps(a, d)));
+  }
+}
+#include "prefill.h"
 
 class Model {
  public:
-  Model(const std::string& path, const std::string& kernels, int context, int threads) : context_(context), file_(path), device_(0),
-        npu_(device_, kernels, "lfm3.xclbin", kFirst, kLastNoHead), prompt_npu_(device_, kernels, "prompt.xclbin", kPromptFirst, kPromptLast, 2) {
+  Model(const std::string& path, const std::string& kernels, int context, int threads) : context_(context), span_((context + 7) / 8 * 8), file_(path), device_(0),
+        npu_(device_, kernels, "lfm3.xclbin", kFirst, kLastNoHead), prompt_npu_(device_, kernels, "prompt.xclbin", kPromptFirst, kFollowHead, kHeadRuns) {
     omp_set_num_threads(threads);
     // Without this, Windows moves the threads of a process in the background to the slower cores.
     PROCESS_POWER_THROTTLING_STATE power{PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0};
@@ -492,7 +505,10 @@ class Model {
     table_ = file_.at("token_embd.weight", 14, {kDim, kVocab}).data;
     norm_ = file_.floats("output_norm.weight", {kDim});
     for (int l = 0; l < kLayers; l++) load(l);
-    for (int i = 0; i < kRuns; i++) build(i), build_prompt(i);
+    for (int i = 0; i < kRuns; i++) build(i), build_prompt(i, prompt_runs_[i], false);
+    build_prompt(kRuns - 1, follow_last_, true);
+    build_head();
+    prefill_ = std::make_unique<Prefill>(device_, kernels, layers_, span_);
     // Pairs 32..63 are not rotated in full attention layers (partial rotary factor 0.5).
     for (int i = 0; i < 64; i++) {
       inv_freq_[0][i] = i < 32 ? std::pow(1e6, -i / 64.0) : 0.0;
@@ -519,6 +535,7 @@ class Model {
     require(position >= 0 && position <= position_, "can only go back");
     position_ = position;
     second_ = nullptr;
+    prefill_->forget(position);
     rings([&](Run& run, const Part& part, int c) {
       std::memcpy(run.chunk(c, part.tail_chunk) + kTailState, in, kRingFloats * 4);
       in += kRingFloats;
@@ -636,8 +653,81 @@ class Model {
     require(count >= 0 && count <= context_ - position_, "context is full");
     for (int i = 0; i < count; i++) require(tokens[i] >= 0 && tokens[i] < kVocab, "token out of range");
     second_ = nullptr;
-    batches(tokens, count);
+    if (count > 2 * kTokens) chunks(tokens, count);
+    else batches(tokens, count);
     prompt_npu_.finish();
+  }
+
+  // How follow() draws the tokens
+  struct Sampling {
+    const int *seen, *banned;                                // tokens in the text so far; tokens that must not come
+    int seen_count, banned_count, top_k;
+    float temperature, penalty;
+    const double* numbers;                                   // from 0 to 1, one for each token
+  };
+  // Append tokens[0] and the guesses behind it that are right. out[i]: the token drawn behind token i, as if the ones before it had been
+  // drawn one by one. Returns how many guesses were right.
+  int follow(const int* tokens, int count, int* out, const Sampling& how) {
+    require(count >= 1 && count <= kTokens, "expected 1 to 32 tokens");
+    require(position_ + count <= context_, "context is full");
+    require(how.temperature >= 0 && how.penalty >= 1 && how.top_k >= 1 && how.top_k + how.banned_count <= 1024, "unexpected sampling parameters");
+    for (const auto& [list, n] : {std::pair{tokens, count}, {how.seen, how.seen_count}, {how.banned, how.banned_count}})
+      for (int i = 0; i < n; i++) require(list[i] >= 0 && list[i] < kVocab, "token out of range");
+    const double begin = now();
+    second_ = nullptr;
+    Lane& lane = lanes_[0];
+    lane.tokens = tokens, lane.count = count, lane.position = position_;
+    embed(lane);
+    constexpr size_t kState = 4 * 2 * kGroupFloats;          // the new states of a convolution for one pair
+    states_.resize(13 * kPairs * kState);
+    size_t kept = 0;
+    for (int i = 0; i < kRuns; i++) {
+      Run& single = runs_[i];
+      PromptRun& run = i == kRuns - 1 ? follow_last_ : prompt_runs_[i];
+      size_t convolution = 0;
+      for (auto& p : single.parts)
+        if (p.stage.op == kShortConv) load_states(single, p, run, run.states[convolution++], position_);
+      give_inputs(run, lane.h.data(), lane.x.data());
+      const double start = now();
+      lane.groups = prompt_npu_.execute<float>(run.shape, run.run);
+      times[1] += now() - start;
+      int at = 0;
+      for (size_t c = 0; c < convolution; c++, kept++, at += 4)
+        for (int pair = 0; pair < kPairs; pair++) std::memcpy(&states_[(kept * kPairs + pair) * kState], result(lane.groups, run.shape, pair, at, 0), kState * 4);
+      if (i < kRuns - 1) attention(layers_[single.parts.back().layer], run.shape, at, lane);
+      else last_norm(run.shape, at, lane);
+    }
+    for (auto& run : head_runs_) give_inputs(run, lane.h.data(), lane.x.data());
+    tops_.resize(size_t(kTokens) * kEights);
+    const float* groups[kHeadRuns];
+    for (int i = 0; i < kHeadRuns; i++) {                    // while a run computes, the host looks at the results of the one before
+      prompt_npu_.start(kFollowHead, head_runs_[i].run, kSets, i);
+      if (i > 0) highest(groups[i - 1], i - 1, count);
+      const double start = now();
+      groups[i] = prompt_npu_.wait<float>(kFollowHead, kSets, i);
+      times[1] += now() - start;
+    }
+    highest(groups[kHeadRuns - 1], kHeadRuns - 1, count);
+    since_.assign(kVocab, kTokens);
+    for (int i = count - 1; i > 0; i--) since_[tokens[i]] = static_cast<uint8_t>(i);
+    for (int i = 0; i < how.seen_count; i++) since_[how.seen[i]] = 0;
+    since_[tokens[0]] = 0;
+    for (int i = 0; i < how.banned_count; i++) since_[how.banned[i]] = kBanned;
+#pragma omp parallel for schedule(dynamic)
+    for (int t = 0; t < count; t++) out[t] = draw(groups, t, &lane.y[size_t(t) * kDim], how);
+    require(std::all_of(out, out + count, [](int token) { return token >= 0; }), "the NPU returned invalid logits");
+    int right = 0;
+    while (right + 1 < count && out[right] == tokens[right + 1]) right++;
+    kept = 0;
+    for (auto& run : runs_)
+      for (auto& part : run.parts)
+        if (part.stage.op == kShortConv) keep_states(run, part, right + 1, position_, [&](int pair, int group, int t) {
+          return &states_[(kept * kPairs + pair) * kState] + size_t(group * 2 + t / kCoreTokens) * kGroupFloats;
+        }), kept++;
+    position_ += right + 1;
+    prompt_npu_.finish();
+    times[0] += now() - begin;
+    return right;
   }
 
   double times[3] = {}, test_error[kTests] = {};
@@ -671,8 +761,8 @@ class Model {
       rows("attn_gate.weight", kDim, kHeads, layer.in);
       layer.q_norm = file_.floats(p + "attn_q_norm.weight", {kHead});
       layer.k_norm = file_.floats(p + "attn_k_norm.weight", {kHead});
-      layer.keys.resize((size_t(kKv) * context_ + 8) * kHead);  // attend_batch() reads up to 5 more keys
-      layer.values.resize(size_t(kKv) * context_ * kHead);
+      layer.keys.resize((size_t(kKv) * span_ + 8) * kHead);  // attend_batch() reads up to 5 more keys
+      layer.values.resize(size_t(kKv) * span_ * kHead);
     } else {
       rows("shortconv.in_proj.weight", kDim, 3 * kDim, layer.in);  // B, C, x
       const auto c = file_.floats(p + "shortconv.conv.weight", {kConv, kDim});
@@ -808,14 +898,14 @@ class Model {
     }
   }
 
-  void build_prompt(int index) {
+  // whole: the last run with the residual behind the last layer
+  void build_prompt(int index, PromptRun& run, bool whole) {
     const Run& from = runs_[index];
-    PromptRun& run = prompt_runs_[index];
-    run.shape = index == 0 ? kPromptFirst : index == kRuns - 1 ? kPromptLast : kPromptMiddle;
+    run.shape = index == 0 ? kPromptFirst : index < kRuns - 1 ? kPromptMiddle : whole ? kFollowLast : kPromptLast;
     run.weights = prompt_npu_.buffer(run.offset(kPairs, 0));
     run.data = run.weights.map<uint8_t*>();
-    // The last run ends with the states of the last layer: a prompt needs no residual behind them.
-    const size_t parts = run.shape == kPromptLast ? 3 : from.parts.size();
+    // The last run ends with the states of the last layer: a prompt needs no residual behind them. follow() does, for the output layer.
+    const size_t parts = run.shape == kPromptLast ? 3 : run.shape == kFollowLast ? 5 : from.parts.size();
     int at = kInitPieces;
     for (size_t i = 0; i < parts; i++) {
       const Part& p = from.parts[i];
@@ -834,6 +924,50 @@ class Model {
     run.weights.sync(XCL_BO_SYNC_BO_TO_DEVICE);
     run.run = prompt_npu_.prepare(run.shape, run.weights);
     run.other = prompt_npu_.prepare(run.shape, run.weights, 1);
+  }
+  // The output layer with 4 bits, as the products of attention steps. draw() computes the logits of the best tokens again.
+  void build_head() {
+    constexpr size_t kRow4 = kDim / 32 * 18;
+    std::vector<uint8_t> small(kVocab * kRow4);
+#pragma omp parallel for schedule(static)
+    for (int r = 0; r < kVocab; r++) {
+      float row[kDim];
+      row6(table_ + size_t(r) * kRow6, row);
+      for (int b = 0; b < kDim / 32; b++) {
+        const float* v = row + b * 32;
+        uint8_t* out = &small[r * kRow4 + b * 18];
+        float most = 0;
+        for (int i = 0; i < 32; i++)
+          if (std::abs(v[i]) > std::abs(most)) most = v[i];
+        const float scale = most / -8, inverse = scale ? 1 / scale : 0;
+        _mm_storeu_si16(out, _mm_cvtps_ph(_mm_set_ss(scale), 0));
+        for (int i = 0; i < 16; i++) {
+          const int low = std::min(15, int(v[i] * inverse + 8.5f)), high = std::min(15, int(v[i + 16] * inverse + 8.5f));
+          out[2 + i] = uint8_t(low | high << 4);
+        }
+      }
+    }
+    Rows rows;
+    for (int r = 0; r < kVocab; r++) rows.push_back(&small[r * kRow4]);
+    for (int i = 0; i < kHeadRuns; i++) {
+      PromptRun& run = head_runs_[i];
+      run.shape = kFollowHead;
+      run.weights = prompt_npu_.buffer(run.offset(kPairs, 0));
+      run.data = run.weights.map<uint8_t*>();
+      run.steps.count = kHeadSteps;
+      std::fill_n(run.steps.op, kHeadSteps, int(kStepAttention));
+#pragma omp parallel for schedule(static)
+      for (int pair = 0; pair < kPairs; pair++) {
+        int at = kInitPieces;
+        for (int step = 0; step < kHeadSteps; step++)
+          for (int part = 0; part < 2; part++)
+            for (int c = 0; c < 8; c++)
+              for (int g = part * 4; g < (part ? 7 : 4); g++)
+                pack_piece(rows, size_t(((i * kHeadSteps + step) * 7 + g) * kPairs + pair) * kRows, c, run.data + run.offset(pair, at++));
+      }
+      run.weights.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+      run.run = prompt_npu_.prepare(run.shape, run.weights, i);
+    }
   }
   // The pieces of a step for one pair of cores, in the order of npu/prompt.cc. Returns the position behind them.
   int fill_prompt(const PromptRun& run, const Part& p, int pair, int at) const {
@@ -1047,6 +1181,107 @@ class Model {
     position_ = position;
     times[0] += now() - begin;
   }
+  // Longer prompts, on the NPU with the attention. Its states are the last 6 tokens in order, for 8 rows each. The ring of a core holds
+  // 7 tokens for its rows: 32 of every 512.
+  void chunks(const int* tokens, int count) {
+    const double begin = now();
+    const auto copy_states = [&](bool back) {
+      for (auto& run : runs_)
+        for (auto& part : run.parts) {
+          if (part.stage.op != kShortConv) continue;
+          auto& states = chunk_states_[part.layer];
+          states.resize(size_t(kConv - 1) * kDim);
+          for (int c = 0; c < kCores; c++) {
+            auto* ring = reinterpret_cast<float*>(run.chunk(c, part.tail_chunk) + kTailState);
+            for (int k = 0; k < kConv - 1; k++)
+              for (int e = 0; e < 16; e++) {
+                float *a = ring + (position_ + 1 + k) % kConv * 128 + e * 8, *b = &states[((e / 4 * 64 + c * 4 + e % 4) * (kConv - 1) + k) * 8];
+                std::memcpy(back ? a : b, back ? b : a, 32);
+              }
+            if (back) flush(ring, kRingFloats * 4);
+          }
+        }
+    };
+    copy_states(false);
+    prefill_->run(tokens, count, position_, chunk_states_, [&](int token, float* row) { row6(table_ + size_t(token) * kRow6, row); },
+                  [&](int position) { return rotation(position); }, [&](Layer& l, const float* y, int position, const Angles& a) { remember(l, y, position, a); });
+    position_ += count;
+    copy_states(true);
+    times[1] += prefill_->waited;
+    times[0] += now() - begin;
+  }
+
+  // ---------------------------------------------------------------- the output layer of follow()
+  static constexpr int kEights = kVocab / 8;                 // 8 rows that follow each other
+  static constexpr uint8_t kBanned = 255;
+  // The residual behind the last layer, normalized: y as float32 for draw(), x for the output layer
+  void last_norm(int shape, int at, Lane& lane) {
+#pragma omp parallel for schedule(static)
+    for (int t = 0; t < kTokens; t++) {
+      alignas(64) float row[kDim];
+      for (int r = 0; r < 4; r++)
+        for (int pair = 0; pair < kPairs; pair++)
+          for (int e = 0; e < 4; e++) std::memcpy(row + (r * kPairs + pair) * kRows + e * 8, result(lane.groups, shape, pair, at + r, t) + unit(t, e), 32);
+      float* normal = &lane.y[size_t(t) * kDim];
+      rms_norm(row, norm_.data(), kDim, normal);
+      spread(normal, t, lane.x.data());
+    }
+  }
+  // 8 logits behind token t. row: in the results of one run
+  static const float* eight(const float* groups, int row, int t) {
+    return result(groups, kFollowHead, row / kRows % kPairs, row / 512, t) + unit(t, row / 8 % 4);
+  }
+  void highest(const float* groups, int run, int count) {    // tops_: the largest of 8 logits
+    const int first = run * kHeadGroups * 512, rows = std::min(kVocab - first, kHeadGroups * 512);
+#pragma omp parallel for schedule(static)
+    for (int block = 0; block < rows / kRows; block++)
+      for (int row = block * kRows; row < (block + 1) * kRows; row += 8)
+        for (int t = 0; t < count; t++) {
+          const __m256 v = _mm256_loadu_ps(eight(groups, row, t));
+          const __m128 a = _mm_max_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1)), b = _mm_max_ps(a, _mm_movehl_ps(a, a));
+          tops_[size_t(t) * kEights + (first + row) / 8] = _mm_cvtss_f32(_mm_max_ss(b, _mm_movehdup_ps(b)));
+        }
+  }
+  // A token behind token t, whose normalized residual is x. The 4-bit weights choose the candidates, their logits come from the 6-bit
+  // weights of the file.
+  int draw(const float* const* groups, int t, const float* x, const Sampling& how) const {
+    constexpr int kSpare = 14;                               // more candidates than top_k: the 4-bit weights may order them differently
+    const auto weaken = [&](float v, int row) { return since_[row] == kBanned ? -INFINITY : since_[row] > t ? v : v > 0 ? v / how.penalty : v * how.penalty; };
+    const float* top = &tops_[size_t(t) * kEights];
+    __m512 most = _mm512_set1_ps(-INFINITY);
+    for (int i = 0; i < kEights; i += 16) most = _mm512_max_ps(most, _mm512_loadu_ps(top + i));
+    const float best = _mm512_reduce_max_ps(most);
+    if (!std::isfinite(best)) return -1;
+    const size_t want = size_t(how.top_k) + kSpare;
+    std::vector<std::pair<float, int>> list;
+    for (float low = best - 4; list.size() < want; low -= 3) {
+      list.clear();                                          // all rows from `low` on. The penalty raises no logit above `top`
+      for (int i = 0; i < kEights; i += 16)
+        for (unsigned k = _mm512_cmp_ps_mask(_mm512_loadu_ps(top + i), _mm512_set1_ps(low), _CMP_GE_OQ); k; k &= k - 1) {
+          const int row = (i + static_cast<int>(_tzcnt_u32(k))) * 8, run = row / (kHeadGroups * 512);
+          const float* v = eight(groups[run], row - run * kHeadGroups * 512, t);
+          for (int j = 0; j < 8; j++)
+            if (const float w = weaken(v[j], row + j); w >= low) list.emplace_back(w, row + j);
+        }
+    }
+    const auto higher = std::greater<std::pair<float, int>>();
+    std::nth_element(list.begin(), list.begin() + want - 1, list.end(), higher);
+    list.resize(want);
+    // Tokens that are far below the best one never come: do not compute them.
+    const float floor = std::max_element(list.begin(), list.end())->first - 25 * how.temperature - 1;
+    std::erase_if(list, [&](const auto& c) { return c.first < floor; });
+    for (auto& c : list) c.first = weaken(dot6(table_ + size_t(c.second) * kRow6, x), c.second);
+    std::sort(list.begin(), list.end(), higher);
+    if (how.temperature == 0) return list[0].second;
+    list.resize(std::min<size_t>(list.size(), how.top_k));
+    double sum = 0;
+    for (const auto& c : list) sum += std::exp((double(c.first) - list[0].first) / how.temperature);
+    double left = how.numbers[t] * sum;
+    for (const auto& c : list)
+      if ((left -= std::exp((double(c.first) - list[0].first) / how.temperature)) < 0) return c.second;
+    return list.back().second;
+  }
+
   // The attention of a layer. `at`: the first group of its inputs in the results. h and x become the inputs of the next run.
   void attention(Layer& l, int shape, int at, Lane& lane) {
     const double start = now();
@@ -1094,10 +1329,14 @@ class Model {
   }
   // Keep the convolution states of the last 6 tokens.
   void remember_states(Run& run, const Part& part, const float* groups, int shape, int group, int count, int position) {
+    keep_states(run, part, count, position, [&](int pair, int g, int t) { return result(groups, shape, pair, group + g, t); });
+  }
+  // from(pair, group, token): where the states are, for the core of this token
+  template <class F> static void keep_states(Run& run, const Part& part, int count, int position, F from) {
     for (int c = 0; c < kPairs; c++) {
       auto* ring = reinterpret_cast<float*>(run.chunk(c, part.tail_chunk) + kTailState);
       for (int t = std::max(0, count - (kConv - 1)); t < count; t++)
-        for (int e = 0; e < 16; e++) std::memcpy(ring + (position + t) % kConv * 128 + e * 8, result(groups, shape, c, group + e / 4, t) + unit(t, e % 4), 32);
+        for (int e = 0; e < 16; e++) std::memcpy(ring + (position + t) % kConv * 128 + e * 8, from(c, e / 4, t) + unit(t, e % 4), 32);
       flush(ring, kRingFloats * 4);
     }
   }
@@ -1112,22 +1351,14 @@ class Model {
       }
     return a;
   }
-  static void rotate(float* v, const float* cos, const float* sin) {
-    for (int i = 0; i < 64; i += 16) {
-      const __m512 a = _mm512_loadu_ps(v + i), b = _mm512_loadu_ps(v + 64 + i);
-      const __m512 c = _mm512_loadu_ps(cos + i), d = _mm512_loadu_ps(sin + i);
-      _mm512_storeu_ps(v + i, _mm512_fmsub_ps(a, c, _mm512_mul_ps(b, d)));
-      _mm512_storeu_ps(v + 64 + i, _mm512_fmadd_ps(b, c, _mm512_mul_ps(a, d)));
-    }
-  }
   // y holds the queries, keys, values and gates of one token.
   void remember(Layer& l, const float* y, int position, const Angles& angles) const {
     const float *k = y + kDim, *v = k + kKv * kHead;
     for (int h = 0; h < kKv; h++) {
-      float* key = &l.keys[(size_t(h) * context_ + position) * kHead];
+      float* key = &l.keys[(size_t(h) * span_ + position) * kHead];
       rms_norm(k + h * kHead, l.k_norm.data(), kHead, key);
       rotate(key, angles.cos[l.sliding], angles.sin[l.sliding]);
-      std::memcpy(&l.values[(size_t(h) * context_ + position) * kHead], v + h * kHead, kHead * 4);
+      std::memcpy(&l.values[(size_t(h) * span_ + position) * kHead], v + h * kHead, kHead * 4);
     }
   }
   // The query heads of one kv head read its keys and values together. y and out: 7 * 512 and 2,048 values for each token.
@@ -1139,7 +1370,7 @@ class Model {
       float top[kQueries], sum[kQueries];
       float* score[kQueries];  // from `first` on
     } token[kSets];
-    const float *keys = &l.keys[size_t(kv) * context_ * kHead], *values = &l.values[size_t(kv) * context_ * kHead];
+    const float *keys = &l.keys[size_t(kv) * span_ * kHead], *values = &l.values[size_t(kv) * span_ * kHead];
     const size_t padded = (size_t(position) + count + 15) / 16 * 16;
     thread_local std::vector<float> scores;
     scores.resize(padded * kQueries * count);
@@ -1217,7 +1448,7 @@ class Model {
   void attend_batch(const Layer& l, const float* y, int position, int count, int head, const Angles* angles, float* out) const {
     constexpr int kPair = 2, kKeys = 6, kBlock = 48;  // a block of keys or values fits the L1 cache
     const int first = l.sliding ? std::max(0, position + 1 - kWindow) : 0, n = position + count - first;
-    const size_t base = (size_t(head / (kHeads / kKv)) * context_ + first) * kHead;
+    const size_t base = (size_t(head / (kHeads / kKv)) * span_ + first) * kHead;
     const float *keys = &l.keys[base], *values = &l.values[base];
     alignas(64) float q[kPair][kHead][16] = {}, one[kHead];
     for (int h = 0; h < kPair; h++)
@@ -1411,11 +1642,23 @@ class Model {
       }
       compare(kTestHead, have.data(), want.data(), have.size());
     }
+    // The long way through all layers against the short one: the values of the last attention layer. The two ways round differently.
+    constexpr int kCount = 96;
+    int tokens[kCount];
+    for (int i = 0; i < kCount; i++) tokens[i] = 1000 + i * 997;
+    const Layer& deepest = layers_[kLayers - 2];
+    reset();
+    batches(tokens, kCount);
+    const std::vector<float> values(deepest.values.begin(), deepest.values.begin() + kCount * kHead);
+    reset();
+    chunks(tokens, kCount);
+    compare(kTestPrefill, deepest.values.data(), values.data(), values.size());
     // Rounding x to bfloat16 gives about 0.003.
-    for (double e : test_error) require(e < 1e-2, "NPU result differs from the reference: " + std::to_string(e));
+    for (int i = 0; i < kTests; i++)
+      require(test_error[i] < (i == kTestPrefill ? 0.1 : 1e-2), "NPU result " + std::to_string(i) + " differs from the reference: " + std::to_string(test_error[i]));
   }
 
-  int context_, position_ = 0;
+  int context_, span_, position_ = 0;  // span_: positions in the keys and values of a head, a multiple of 8
   const Block* second_ = nullptr;  // the output layer of the second token of the last step
   float second_h_[kDim];
   std::vector<int> chosen_;  // see refine()
@@ -1427,9 +1670,13 @@ class Model {
   std::vector<float> norm_;
   Layer layers_[kLayers];
   Run runs_[kRuns];
-  PromptRun prompt_runs_[kRuns];
+  PromptRun prompt_runs_[kRuns], follow_last_, head_runs_[kHeadRuns];
   double inv_freq_[2][64];
   Lane lanes_[2];
+  std::vector<float> states_, tops_;     // see follow()
+  std::vector<uint8_t> since_;           // the first token of a follow() for which a token counts as seen. kBanned: never comes
+  std::vector<float> chunk_states_[kLayers];
+  std::unique_ptr<Prefill> prefill_;
 };
 
 thread_local std::string error;
@@ -1462,7 +1709,11 @@ API int lfm3_back(void* m) {
 API int lfm3_prompt(void* m, const int* tokens, int count) {
   return guard([&] { static_cast<Model*>(m)->prompt(tokens, count); return 0; }, -1);
 }
-// total, NPU wait, attention. Clears the counters.
+API int lfm3_follow(void* m, const int* tokens, int count, int* out, const int* seen, int seen_count, const int* banned, int banned_count, int top_k,
+                    float temperature, float penalty, const double* numbers) {
+  return guard([&] { return static_cast<Model*>(m)->follow(tokens, count, out, {seen, banned, seen_count, banned_count, top_k, temperature, penalty, numbers}); }, -1);
+}
+// total, NPU wait, attention on the host. Clears the counters.
 API void lfm3_times(void* m, double* out) {
   auto& t = static_cast<Model*>(m)->times;
   std::copy_n(t, 3, out);

@@ -35,22 +35,35 @@ for start in START:
         raise SystemExit("steps with two tokens differ")
 
 engine.drafts = Drafts()
+LENGTHS = 9, 132  # single tokens and batches; the prompt program with the attention on the NPU
+
+
+def read_all():
+    logits = []
+    for n in LENGTHS:
+        engine.reset()
+        logits += [engine.read(ids[:n]).copy(), engine.step(ids[n]).copy()]
+    return logits
+
+
+want = read_all()
 engine.reset()
-want = engine.read(ids[:9]).copy()
+engine.read(ids[300:700])  # longer than the next ones
+engine.follow(ids[700], ids[701:732])
+again = read_all()
 engine.reset()
 engine.step(ids[20])  # a step without a saved state before the next read
-again = [engine.read(ids[:9]).copy()]
+again += read_all()
 engine.reset()
-again.append(engine.read(np.repeat(np.array(ids[:9], np.int32), 2)[::2]).copy())  # an array with gaps
+again += [engine.read(np.repeat(np.array(ids[:9], np.int32), 2)[::2]).copy(), engine.step(ids[9]).copy(), *want[2:]]  # an array with gaps
 for wrong in (-1, 128000, 2**40):
     try:
         engine.step(wrong)
         raise SystemExit(f"token {wrong} was accepted")
     except ValueError:
         pass
-engine.reset()
-again.append(engine.read(ids[:9]).copy())
-if not all(np.array_equal(want, y) for y in again):
+again += read_all()
+if not all(np.array_equal(a, b) for a, b in zip(want * (len(again) // len(want)), again)):
     raise SystemExit("earlier calls change the result")
 print("earlier calls: no effect")
 engine.close()

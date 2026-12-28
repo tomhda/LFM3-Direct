@@ -6,9 +6,10 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "engine"))
 import numpy as np
 from tokenizers import Tokenizer
-from lfm3 import Engine
+from lfm3 import Copies, Engine
 
 STOP, THINK, END_THINK = 124900, 124901, 124902
+TOP_K, PENALTY = 50, 1.1
 GRAY, NORMAL = ("\x1b[90m", "\x1b[0m") if sys.stdout.isatty() else ("", "")
 if GRAY:
     os.system("")  # makes the Windows console accept the color codes
@@ -18,7 +19,7 @@ JAPANESE = ctypes.windll.kernel32.GetUserDefaultUILanguage() & 0x3FF == 0x11  # 
 say = lambda english, japanese: print(japanese if JAPANESE else english)
 
 
-def sample(logits, seen, banned, rng, temperature, top_k=50, penalty=1.1):
+def sample(logits, seen, banned, rng, temperature, top_k=TOP_K, penalty=PENALTY):
     y = logits.copy()
     ids = np.fromiter(seen, int)
     y[ids] = np.where(y[ids] > 0, y[ids] / penalty, y[ids] * penalty)
@@ -34,10 +35,36 @@ class Chat:
     def __init__(self, engine, tok, args):
         self.engine, self.tok, self.args = engine, tok, args
         self.rng = np.random.default_rng(args.seed)
+        self.copies = Copies()
         self.turns = []  # the tokens of each question with its answer
 
     def encode(self, text):
         return self.tok.encode(text, add_special_tokens=False).ids
+
+    def answer(self, y, ids, limit, thinking):
+        """The tokens behind `ids`, at most `limit`, without the end token. y: the logits behind `ids`"""
+        temperature, seen, count = self.args.temperature, set(ids), 0
+        banned = lambda: [THINK] if thinking else [THINK, END_THINK]
+        new = [sample(y, seen, banned(), self.rng, temperature)]
+        while True:
+            for token in new:
+                if token == STOP:
+                    return
+                yield token
+                count += 1
+                seen.add(token)
+                thinking = thinking and token != END_THINK
+            if count >= limit:
+                return
+            # The context has all tokens but the last one. Text that repeats an earlier part comes many tokens at a time.
+            guesses = self.copies.draft(self.engine.tokens + [token], limit - count - 1)
+            special = [i for i, t in enumerate(guesses) if t in (STOP, THINK, END_THINK)]  # the banned tokens change here
+            guesses = guesses[:special[0]] if special else guesses
+            if len(guesses) > 1:
+                new = self.engine.follow(token, guesses, seen, banned(), temperature, TOP_K, PENALTY, self.rng)
+                self.copies.check(len(new) - 1)
+            else:
+                new = [sample(self.engine.step(token), seen, banned(), self.rng, temperature)]
 
     def ask(self, question):
         args = self.args
@@ -60,19 +87,14 @@ class Chat:
 
         begin = time.perf_counter()
         y = self.engine.read(ids)
-        ready, count, part, seen, thinking = time.perf_counter(), 0, [], set(ids), not args.no_think
+        ready, count, part, thinking = time.perf_counter(), 0, [], not args.no_think
         shown = ""
         limit = min(args.max_tokens or args.context, args.context - len(ids))
-        stopped, ended = [], False
+        stopped, ended = [], True
         previous = signal.signal(signal.SIGINT, lambda *_: stopped.append(True))  # Ctrl+C ends the answer, not the program
         print(GRAY if thinking else "", end="")
-        while count < limit and not stopped:
-            token = sample(y, seen, [THINK] if thinking else [THINK, END_THINK], self.rng, args.temperature)
-            if token == STOP:
-                ended = True
-                break
+        for token in self.answer(y, ids, limit, thinking):
             count += 1
-            seen.add(token)
             if token == END_THINK:
                 print(NORMAL, end="\n\n", flush=True)
                 part, shown, thinking = [], "", False
@@ -82,7 +104,10 @@ class Chat:
                 if not text.endswith("\ufffd"):  # wait for the rest of a multi-token character
                     print(text[len(shown):], end="", flush=True)
                     shown = text
-            y = self.engine.step(token)
+            if stopped:
+                break
+        else:
+            ended = count < limit
         done = time.perf_counter()
         signal.signal(signal.SIGINT, previous)
         # Earlier answers stay in the context without their thoughts, as in the chat template of the model.

@@ -4,12 +4,7 @@
 // so x circulates once for 2 to 4 products.
 // x is the sum of two bfp16 numbers with 8-bit mantissas; 8 neighbouring values of a token share an exponent.
 #include "layout.h"
-#include "simd.h"
-
-using A64 = aie::accum<accfloat, 64>;
-#define NOINLINE static __attribute__((noinline))
-#define INLINE_MEMBER __attribute__((always_inline))
-#define NOINLINE_MEMBER __attribute__((noinline))
+#include "pair.h"
 
 struct Norm {             // one factor per token, repeated 8 times: [4 tokens][8]
   B hi[4], lo[4];
@@ -20,7 +15,6 @@ struct Constant {
   v8int8 exponent;        // of a bfp16 value whose mantissas are integers
 };
 
-INLINE v64accfloat join(const A &a, const A &b) { return A64(aie::concat(a, b)); }
 INLINE D rows(const float *weight) { return split(acc(aie::load_v<8>(weight).grow_replicate<32>())); }
 INLINE int four(int unit, int i) { return unit % 2 * 2 + i; }   // which 4 of the 16 tokens
 
@@ -163,24 +157,6 @@ NOINLINE void convolve(const float *weight, const float *before, const float *st
 }
 
 // ---------------------------------------------------------------- data movement
-// Buffers between a core and a DMA channel. The locks are those of prompt_graph.py.
-template <int N> struct Ring {
-  int32 *buffer[N];
-  int32_t acquire, release, at;
-  // Not inlined: Peano merges the address updates of many stores to one object and writes some of them to the wrong place.
-  NOINLINE_MEMBER void locks(int32_t to_acquire, int32_t to_release) {
-    acquire = to_acquire;
-    release = to_release;
-    at = 0;
-  }
-  INLINE_MEMBER int32 *take() {
-    acquire_greater_equal(acquire, 1);
-    int32 *p = buffer[at];
-    at = at + 1 == N ? 0 : at + 1;
-    return p;
-  }
-  INLINE_MEMBER void give() const { ::release(release, 1); }
-};
 constexpr int kAhead = 4;           // parts sent before the first one is used
 constexpr int kBlocks = 7680 / 512; // rounds of the feed-forward products
 
@@ -313,7 +289,6 @@ struct Core {
 
 extern "C" void run(int32 *w0, int32 *w1, int32 *w2, int32 *w3, int32 *w4, int32 *x0, int32 *x1, int32 *x2, int32 *r, int32 *y0, int32 *y1,
                     int32 *hand, float *h, float *own, int32 *narrow, int32 *extra, float *norm, int32 *constant, int32 *steps, int32_t second) {
-  // Locks 48 to 63 are those of this tile, 32 to 47 those of the tile above, 0 to 15 those of the tile below.
   Core c;
   int32 *const weights[5] = {w0, w1, w2, w3, w4};
   for (int i = 0; i < 5; i++) c.w.buffer[i] = weights[i];

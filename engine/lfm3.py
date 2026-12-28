@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
-TESTS = ("conv_in", "conv_out", "ffn", "attn_in", "head", "prompt")
+TESTS = ("conv_in", "conv_out", "ffn", "attn_in", "head", "prompt", "prefill")
 VOCAB = 128000
 
 
@@ -52,6 +52,49 @@ class Drafts:
             self.last = None
 
 
+class Copies:
+    """Guesses several tokens for Engine.follow(): the ones behind the last place with the same 4 tokens or more. The prompt is such a place
+    when the answer repeats a part of it."""
+    SHORTEST, LONGEST, MOST = 4, 24, 31  # equal tokens, guesses
+
+    def __init__(self):
+        self.places, self.known = {}, []
+        self.right = [2.0, 4.0, 10.0]  # how many guesses were right lately, behind 4, 6 and 10 equal tokens
+        self.kind = self.count = 0  # of the last draft
+
+    def draft(self, tokens, most=MOST):
+        """The guesses for the tokens behind `tokens`, or []."""
+        n = self.SHORTEST
+        if self.known != tokens[:len(self.known)]:
+            self.places, self.known = {}, []
+        for i in range(max(n, len(self.known) + 1), len(tokens) + 1):
+            self.places.setdefault(tuple(tokens[i - n:i]), []).append(i)
+        self.known = list(tokens)
+        best, size = None, 0
+        for at in self.places.get(tuple(tokens[-n:]), [])[-17:-1]:
+            same = n
+            while same < self.LONGEST and at > same and tokens[at - same - 1] == tokens[len(tokens) - same - 1]:
+                same += 1
+            if same >= size:
+                best, size = at, same
+        if best is None:
+            return []
+        self.kind = kind = (size >= 6) + (size >= 10)
+        count = min(int(2 + 2 * self.right[kind]), self.MOST)
+        # follow() has to be faster than this many single tokens. Its time grows with the guesses and with the context.
+        if self.right[kind] + 1 < 1.75 + 0.012 * count + len(tokens) * (2e-4 + 7e-6 * count):
+            self.right[kind] += 0.05
+            return []
+        guesses = tokens[best:best + min(most, count)]
+        self.count = len(guesses)
+        return guesses
+
+    def check(self, right):
+        """Tell how many guesses of the last draft were right."""
+        old = self.right[self.kind]
+        self.right[self.kind] += ((right if right < self.count else max(right, old) + 4) - old) / 4
+
+
 class Engine:
     """One conversation. Use it from one thread at a time."""
 
@@ -63,13 +106,14 @@ class Engine:
             d = self.dll = c.CDLL(str(ROOT / "build/engine.dll"))
         except OSError as e:
             raise RuntimeError("cannot load engine.dll. It needs the NPU driver and the Microsoft Visual C++ Redistributable (x64)") from e
-        if not hasattr(d, "lfm3_second"):
+        if not hasattr(d, "lfm3_follow"):
             raise RuntimeError("the files in build/ belong to another version: python build.py")
         d.lfm3_error.restype = c.c_char_p
         d.lfm3_open.restype = c.c_void_p
         d.lfm3_open.argtypes = [c.c_char_p, c.c_char_p, c.c_int, c.c_int]
         d.lfm3_step.argtypes = [c.c_void_p, c.c_void_p, c.c_int, c.c_void_p]
         d.lfm3_prompt.argtypes = [c.c_void_p, c.c_void_p, c.c_int]
+        d.lfm3_follow.argtypes = [c.c_void_p, c.c_void_p, c.c_int, c.c_void_p, c.c_void_p, c.c_int, c.c_void_p, c.c_int, c.c_int, c.c_float, c.c_float, c.c_void_p]
         d.lfm3_restore.argtypes = [c.c_void_p, c.c_int, c.c_void_p]
         d.lfm3_reset.argtypes = d.lfm3_close.argtypes = d.lfm3_back.argtypes = [c.c_void_p]
         d.lfm3_times.argtypes = d.lfm3_test.argtypes = d.lfm3_save.argtypes = d.lfm3_second.argtypes = [c.c_void_p, c.c_void_p]
@@ -126,7 +170,7 @@ class Engine:
         return logits
 
     def prompt(self, tokens):
-        """Append all tokens, 32 at a time, and return the logits of the last one."""
+        """Append all tokens, up to 1,024 at a time, and return the logits of the last one."""
         ids = token_ids(tokens)
         self._drop()
         if self.drafts:
@@ -161,6 +205,25 @@ class Engine:
         self._step([token] if draft is None else [token, draft], want_logits)
         self.draft = draft
         return self.logits if want_logits else None
+
+    def follow(self, token, guesses, seen=(), banned=(), temperature=0.0, top_k=50, penalty=1.0, rng=None):
+        """Append `token` and the guesses that turn out right. Returns the tokens behind `token`: the right guesses and one more, which is
+        not in the context yet. At most 31 guesses.
+
+        Every token is drawn from the logits behind the ones before it, as with a step() for each of them.
+        seen: the tokens for the repetition penalty. The guesses count as seen from their place on. banned: tokens that must not come"""
+        ids = token_ids([token, *guesses])
+        seen, banned = (np.fromiter(v, np.int32) for v in (seen, banned))
+        out, numbers = np.empty(len(ids), np.int32), (rng or np.random.default_rng()).random(len(ids))
+        self._drop()
+        if self.drafts:
+            self.drafts.check(int(token))
+        right = self.dll.lfm3_follow(self.handle, ids.ctypes.data, len(ids), out.ctypes.data, seen.ctypes.data, len(seen), banned.ctypes.data, len(banned),
+                                     top_k, temperature, penalty, numbers.ctypes.data)
+        self._check(right < 0)
+        self.steps += 1
+        self.tokens += ids[:right + 1].tolist()
+        return out[:right + 1].tolist()
 
     def _step(self, tokens, want_logits=True):
         ids = np.asarray(tokens, np.int32)

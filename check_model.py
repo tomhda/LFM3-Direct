@@ -2,6 +2,7 @@
 
 The errors are those of all logits and of the 50 largest ones.
 The prompts are read once token by token and once in batches. The batches start with a detour from which the engine goes back.
+The answers also go through follow() as guesses, up to 32 tokens at a time: the token it draws at every position is compared.
 A context of 4,000 tokens is read 100 tokens at a time and compared after each part and for 40 generated tokens."""
 import gc, json, sys, time
 from pathlib import Path
@@ -47,7 +48,13 @@ def run_engine():
         engine.read(ids[:prompt // 2])
         engine.prompt(ids[prompt // 3:prompt // 2])
         batch = {prompt - 1: engine.read(ids[:prompt]).copy()} | {prompt + n: engine.step(i).copy() for n, i in enumerate(ids[prompt:])}
-        runs[name] = (prompt, ids, tops, kept, batch)
+        engine.reset()
+        engine.read(ids[:prompt])
+        drawn = []
+        while prompt + len(drawn) < len(ids):
+            at = prompt + len(drawn)
+            drawn += engine.follow(ids[at], ids[at + 1:at + 32])
+        runs[name] = (prompt, ids, tops, kept, batch, drawn)
         print(name, prompt, len(ids) - prompt, repr(tok.decode(ids[prompt:], skip_special_tokens=False))[:160], flush=True)
     source = (ROOT / "engine/engine.cpp").read_text(encoding="utf-8")
     ids = tok.encode(chat(f"Explain this program.\n{source}"), add_special_tokens=False).ids[:CONTEXT]
@@ -55,7 +62,7 @@ def run_engine():
     for _ in range(40):
         ids.append(int(batch[len(ids) - 1].argmax()))
         batch[len(ids) - 1] = engine.step(ids[-1]).copy()
-    runs["context"] = (CONTEXT, ids, [], {}, batch)
+    runs["context"] = (CONTEXT, ids, [], {}, batch, [])
     engine.close()
     return runs
 
@@ -102,9 +109,9 @@ def compare(runs):
     norm = hf.Lfm3RMSNorm(2048, 1e-5)
     norm.weight = torch.nn.Parameter(get("output_norm.weight"))
     report = {}
-    for name, (prompt, ids, tops, kept, batch) in runs.items():
+    for name, (prompt, ids, tops, kept, batch, drawn) in runs.items():
         h = norm(states[name][0])
-        same, missed, errors, batch_missed, batch_errors, top_errors = 0, [], [], [], [], []
+        same, missed, errors, batch_missed, batch_errors, top_errors, drawn_missed = 0, [], [], [], [], [], []
         for i in range(0, len(ids), 64):
             y = h[i:i + 64] @ table.T
             best = y.topk(TOP)
@@ -114,6 +121,8 @@ def compare(runs):
                     same += 1
                 elif tops:
                     missed.append((at, round(float(best.values[j, 0] - y[j, tops[at]]), 4)))
+                if 0 <= at - prompt < len(drawn) and drawn[at - prompt] != int(best.indices[j, 0]):
+                    drawn_missed.append((at, round(float(best.values[j, 0] - y[j, drawn[at - prompt]]), 4)))
                 d = y[j].numpy()
                 if at in kept:
                     errors.append(float(np.linalg.norm(kept[at] - d) / np.linalg.norm(d)))
@@ -125,6 +134,8 @@ def compare(runs):
                     if b.argmax() != d.argmax():
                         batch_missed.append((at, round(float(d.max() - d[b.argmax()]), 4)))
         single = dict(positions=len(ids), same=same, missed=missed, logits_l2=[float(np.median(errors)), max(errors)]) if tops else {}
+        if drawn:
+            single["follow"] = dict(positions=len(drawn), same=len(drawn) - len(drawn_missed), missed=drawn_missed)
         report[name] = dict(prompt=prompt, **single,
                             batch=dict(positions=len(batch), same=len(batch) - len(batch_missed), missed=batch_missed,
                                        logits_l2=[float(np.median(batch_errors)), max(batch_errors)],

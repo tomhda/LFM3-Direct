@@ -8,21 +8,27 @@ LFM3-1.7B has 24 layers: 13 with a short convolution (kernel size 7) and 11 with
 
 | Device | Work |
 |---|---|
-| NPU | All matrix products, RMSNorm, residual additions, SiLU gates and short convolutions of the 24 layers, and a 2-bit output layer |
-| CPU (AVX-512) | Embedding lookup, attention with RoPE, the KV cache, and the recomputation of the largest logits |
+| NPU | All matrix products and SiLU gates of the 24 layers, and a 2-bit output layer |
+| NPU, decode and prefill with up to 64 tokens | RMSNorm, residual additions and short convolutions |
+| NPU, prefill with more than 64 tokens | Attention |
+| CPU (AVX-512) | Embedding lookup, the KV cache, and the recomputation of the largest logits |
+| CPU, decode and prefill with up to 64 tokens | Attention with RoPE |
+| CPU, prefill with more than 64 tokens | RMSNorm, residual additions, short convolutions and RoPE |
 
-One NPU run covers everything from the output of one attention layer to the input of the next. A forward pass takes 12 runs, for two consecutive tokens in decode or for 32 tokens in prefill.
+In decode and in prefill with up to 64 tokens, one NPU run covers everything from the output of one attention layer to the input of the next. A forward pass takes 12 runs, for two consecutive tokens in decode or for 32 tokens in prefill. Prefill with more than 64 tokens takes 3 runs per layer for 128 or 256 tokens.
 
 ## Files
 
 | Path | Contents |
 |---|---|
 | [`npu/lfm3.cc`](../npu/lfm3.cc) | AIE2P kernels for decode |
-| [`npu/prompt.cc`](../npu/prompt.cc) | AIE2P kernels for prefill |
-| [`npu/product.py`](../npu/product.py) | Generates the assembly of the prefill matrix product from a modulo schedule |
-| [`npu/simd.h`](../npu/simd.h), [`npu/layout.h`](../npu/layout.h) | Operations and data layouts shared by the kernels and the host |
-| [`npu/graph.py`](../npu/graph.py), [`npu/prompt_graph.py`](../npu/prompt_graph.py) | Core placement, data movement and instruction streams (mlir-aie) |
+| [`npu/prompt.cc`](../npu/prompt.cc) | AIE2P kernels for prefill with up to 64 tokens |
+| [`npu/prefill.cc`](../npu/prefill.cc) | AIE2P kernels for prefill with more than 64 tokens |
+| [`npu/product.py`](../npu/product.py), [`npu/prefill_product.py`](../npu/prefill_product.py) | Generate the assembly of the prefill matrix products from modulo schedules |
+| [`npu/simd.h`](../npu/simd.h), [`npu/pair.h`](../npu/pair.h), [`npu/layout.h`](../npu/layout.h) | Operations and data layouts shared by the kernels and the host |
+| [`npu/graph.py`](../npu/graph.py), [`npu/prompt_graph.py`](../npu/prompt_graph.py), [`npu/prefill_graph.py`](../npu/prefill_graph.py) | Core placement, data movement and instruction streams (mlir-aie) |
 | [`engine/engine.cpp`](../engine/engine.cpp) | GGUF loader, weight layout, XRT runs, attention |
+| [`engine/prefill.h`](../engine/prefill.h) | Host side of the prefill with more than 64 tokens |
 | [`engine/lfm3.py`](../engine/lfm3.py) | Python binding |
 
 ## Decode
@@ -44,6 +50,15 @@ The prediction looks for the last 3 tokens, then for the last 2 and the last one
 
 The logits are bitwise identical to those of single tokens. [`check_two.py`](../check_two.py) verifies this.
 
+### Repeated text
+
+`Engine.follow()` verifies up to 31 predicted tokens in one forward pass. `chat.py` uses it for answers that repeat parts of the context, such as a corrected text or program: `Copies` looks for the last 4 or more tokens in the context and predicts the tokens that followed them.
+
+- The forward pass uses the prefill program for 32 tokens, which also returns the residual after the last layer.
+- The output layer for these tokens is quantized to 4 bits and takes 3 more runs of the same program. The CPU recomputes the largest logits with the Q6_K weights. The weights for these runs take 216 MB.
+- The CPU draws a token at every position with repetition penalty, top-k and temperature, from the logits after the preceding tokens. The predictions are accepted up to the first one that differs from the drawn token. The KV cache and the convolution states continue from the last accepted token.
+- The number of predictions depends on how many were right recently. If they are not expected to save time, `chat.py` uses `Engine.step()`.
+
 ### Output layer
 
 The NPU computes the logits of the whole vocabulary with an output layer quantized to 2 bits. The CPU then recomputes at least the 512 largest ones with the Q6_K weights of the GGUF file and a float32 input. If the 50th largest recomputed value minus 4 times the error (root mean square) is below the smallest candidate, the CPU also recomputes the logits down to that value. The other logits remain approximations from the 2-bit weights. The logits of control tokens such as `<|im_end|>` are always recomputed.
@@ -52,14 +67,31 @@ The output layer takes 74 MB of transfers per forward pass, a quarter of what on
 
 ## Prefill
 
-Prefill uses a second xclbin with 32 cores. Two vertically adjacent cores form a pair, and each weight transfer serves 32 tokens.
+The number of new tokens selects one of two programs, each with its own xclbin and 32 cores. The last token of a prompt runs through the decode path, which returns the logits.
+
+### More than 64 tokens
+
+The program processes chunks of 128 tokens. A layer takes three runs:
+
+1. The input projection of the short convolution, or the projections to queries, keys, values and gates
+2. The output projection of the short convolution, or the attention with its output projection
+3. The feed-forward block
+
+- Two vertically adjacent cores form a pair, share a weight stream and compute 64 tokens each. Each core expands the 4-bit weights of 32 rows to bfp16 values that include the scales. The other core reads them through shared memory.
+- Each pair computes the attention of one query head. It reads the keys and values from host memory in blocks of 32 positions. The host writes the number of blocks into the instruction stream before each run. Layers with a sliding window start at the first block of the window.
+- Between two runs, the CPU computes RMSNorm, the residual additions, the short convolutions, RoPE and the sigmoid of the attention gates, and converts the next inputs to bfp16.
+- Up to 4 runs at different steps are in progress. The CPU prepares the next step of one while the NPU computes another. With more than 512 tokens, a run contains two chunks.
+- The weights for this program take 809 MB in addition to those of the other programs.
+
+### Up to 64 tokens
+
+Two vertically adjacent cores form a pair, and each weight transfer serves 32 tokens.
 
 - The weights arrive in the memory of the lower core. Both cores read them from there through shared memory, and each computes 16 tokens.
 - A core keeps only its own rows of the residual stream and the current input of the product.
 - After every 512 columns, two stages of memory tiles join the inputs from the 16 pairs and broadcast them to the 16 cores that work on the same tokens.
 - Weights are stored in blocks of 32 rows × 256 columns (4,608 bytes) with 4-bit values and bfloat16 scales. The load instructions of the core expand the values to 8 bits. This layout takes 816 MB in addition to the decode weights.
 - Two batches of 32 tokens are processed concurrently, one NPU run apart. While the NPU computes one batch, the CPU computes the attention of the other. The results are bit-identical to processing one batch at a time.
-- The last token of a prompt runs through the decode path, which returns the logits.
 
 ## Context reuse
 
@@ -74,10 +106,11 @@ The chat template of LFM3 removes the reasoning from earlier answers. With reaso
 - The engine reads the Q4_0 weights of the GGUF file without requantization. Their scales are exactly representable in bfloat16.
 - The output layer for the NPU is quantized from Q6_K to four levels (−1.5, −0.5, 0.5, 1.5) times a scale for every 64 values, which is their root mean square. The recomputation on the CPU uses the Q6_K values unchanged.
 - Decode converts a 4-bit weight `q` to the bfloat16 value `128 + q` by combining it with `0x4300`. A correction from the sum of the inputs removes the offset.
-- Decode rounds the inputs of matrix products to bfloat16. Prefill represents them as the sum of two bfp16 values, which share an exponent among 8 values and have 8-bit mantissas. Both accumulate in float32.
+- Decode rounds the inputs of matrix products to bfloat16. Prefill with up to 64 tokens represents them as the sum of two bfp16 values, which share an exponent among 8 values and have 8-bit mantissas. Prefill with more than 64 tokens uses one bfp16 value, and the core rounds the products of the 4-bit weights and their scales to bfp16. All of them accumulate in float32.
+- The attention on the NPU uses bfp16 for queries, keys, values and attention weights. In the values, 8 consecutive positions share an exponent. The exponential function and the sigmoid of the feed-forward gates use bfloat16 instructions of the core.
 - Products of two float32 values are split into high and low bfloat16 parts.
 
-When it loads a model, the engine compares every stage of the first NPU run and the output layer with a float32 computation on the CPU. It stops with an error if the relative L2 error reaches 0.01.
+When it loads a model, the engine compares every stage of the first NPU run and the output layer with a float32 computation on the CPU. It stops with an error if the relative L2 error reaches 0.01. It also runs both prefill programs with the same 96 tokens and compares the values of the last attention layer, with a limit of 0.1.
 
 ## Accuracy
 
@@ -87,16 +120,20 @@ When it loads a model, the engine compares every stage of the first NPU run and 
 |---|---|---:|---:|---:|
 | Decode only | 232 generated tokens | 232 / 232 | | |
 | Decode only | All 744 positions | 734 / 744 | | 0.21–0.24 (every 8th position) |
-| Prefill, then decode | 236 positions from the end of the prompts | 236 / 236 | 0.0010 | 0.21–0.23 |
-| Prefill | Every 100th position up to 4,000, and 40 generated tokens | 80 / 80 | 0.0012 | 0.26 |
+| `Engine.follow()` | 232 generated tokens, passed as predictions | 232 / 232 | | |
+| Prefill, then decode | 195 positions from the end of the prompts with 19–30 tokens | 195 / 195 | 0.0010 | 0.23 |
+| Prefill, then decode | 41 positions from the end of the prompt with 442 tokens | 41 / 41 | 0.0055 | 0.21 |
+| Prefill, 100 tokens at a time | Every 100th position up to 4,000, and 40 generated tokens | 78 / 80 | 0.0069 | 0.25 |
 
 Errors are medians per prompt. Most of the error of all logits comes from the 2-bit approximation of the logits that are not recomputed.
 
-The prefill test first processes other tokens and returns to a saved state, which covers context reuse. All 10 differences are in the 442-token prompt. In that prompt, rounding only the inputs of matrix products to bfloat16 in transformers changes the argmax at 7 positions, with a median relative L2 error of 0.0039.
+Prefill with more than 64 tokens is less accurate than with up to 64 tokens, because the inputs of its matrix products have 8-bit mantissas. At the two positions with a different argmax, the reference logits of the two tokens differ by 0.38 and 0.45. One of them, position 4,003, has the largest error of the 50 largest logits: 0.20, and 0.08–0.28 if the context is processed in parts of other sizes. The error at the other positions is at most 0.08.
+
+The prefill test first processes other tokens and returns to a saved state, which covers context reuse. All 10 differences with decode only are in the 442-token prompt. In that prompt, rounding only the inputs of matrix products to bfloat16 in transformers changes the argmax at 7 positions, with a median relative L2 error of 0.0039.
 
 ## Performance
 
-Measured on a Ryzen AI 7 PRO 350 with 32 GB of memory, Windows 11, NPU driver 32.0.20102.4480 and NPU power mode Performance.
+Measured on a Ryzen AI 7 PRO 350 with 32 GB of memory, Windows 11 and NPU driver 32.0.20102.4480. The NPU power mode is Performance unless a table states Default.
 
 ### Comparison
 
@@ -144,7 +181,22 @@ Medians of 4 rounds. The rounds with 3,500 tokens compare LFM3-Direct and FastFl
 - **LFM3-Direct** values are the time of `Engine.read()` and the rate of `Engine.step()`.
 - Windows execution speed throttling was disabled for all processes. The Windows power plan was Balanced on AC power.
 
-The prefill time of LFM3-Direct includes attention on the CPU, which grows with the square of the prompt length. With 2,048 tokens or more, FastFlowLM has a shorter prefill time than v0.1.0.
+Prefill in v0.1.0 includes attention on the CPU, which grows with the square of the prompt length. With 2,048 tokens or more, FastFlowLM has a shorter prefill time than v0.1.0.
+
+### Prefill by length
+
+Time of `Engine.read()` with this version, including the decode pass for the last token. Medians of 7 runs with the ranges in parentheses, NPU power mode Default.
+
+| Prompt tokens | Time (s) |
+|---:|---:|
+| 32 | 0.033 (0.032–0.034) |
+| 64 | 0.044 (0.043–0.046) |
+| 128 | 0.050 (0.050–0.052) |
+| 256 | 0.062 (0.061–0.064) |
+| 512 | 0.100 (0.099–0.102) |
+| 1,024 | 0.181 (0.174–0.184) |
+| 2,048 | 0.352 (0.347–0.357) |
+| 3,500 | 0.610 (0.605–0.615) |
 
 ### Decode by context length
 
@@ -171,19 +223,32 @@ Speed in tok/s when 12 answers of the model (88–400 tokens) are passed to `Eng
 
 The CPU load of this version is 0.5–0.6 cores.
 
+Speed of `chat.py` in tok/s for 17 questions with temperature 0.1 and reasoning disabled. Two runs, NPU power mode Default. A forward pass of `Engine.follow()` takes longer than one of `Engine.step()`.
+
+| Answer | Questions | `Engine.step()` only | With `Engine.follow()` | Tokens per forward pass |
+|---|---:|---:|---:|---:|
+| Explanations in Japanese | 3 | 76–82 | 74–82 | 1.14 |
+| Explanations in English | 3 | 75–79 | 73–77 | 1.08 |
+| Code | 3 | 79–84 | 75–80 | 1.12 |
+| Corrections, prompts of 112–180 tokens | 3 | 100–127 | 132–328 | 2.80 |
+| Corrections, prompts of 416–986 tokens | 3 | 110–117 | 150–676 | 5.59 |
+| Summaries, prompts of 1,028 and 3,026 tokens | 2 | 78–81 | 77–82 | 1.31–1.40 |
+
+The CPU load with `Engine.follow()` is 0.5–0.6 cores for explanations and code and 0.5–1.5 cores for corrections.
+
 ### Conversations
 
-Time of `Engine.read()` for a table with 50 rows followed by two questions, two runs.
+Time of `Engine.read()` for a table with 50 rows followed by two questions, two runs, NPU power mode Default.
 
 | Reasoning | Turn | Tokens in the context | Tokens processed | Time (s) |
 |---|---:|---:|---:|---:|
-| Disabled | 1 | 717 | 717 | 0.41 |
-| Disabled | 2 | 796 | 19 | 0.04 |
-| Disabled | 3 | 846 | 18 | 0.04 |
-| Enabled | 1 | 716 | 716 | 0.41 |
-| Enabled | 2 | 1,277 | 561 | 0.38–0.42 |
-| Enabled | 3 | 1,308 | 31 | 0.04 |
+| Disabled | 1 | 726 | 726 | 0.13–0.14 |
+| Disabled | 2 | 785 | 25 | 0.04 |
+| Disabled | 3 | 844 | 24 | 0.04 |
+| Enabled | 1 | 725 | 725 | 0.14 |
+| Enabled | 2 | 764 | 39 | 0.05 |
+| Enabled | 3 | 802 | 38 | 0.05 |
 
 ### Memory
 
-Loading the model with a context length of 4,096 reduced the free physical memory of the PC by 3.34 GB (10⁹ bytes).
+Loading the model with a context length of 4,096 reduced the free physical memory of the PC by 4.44 GB (10⁹ bytes).

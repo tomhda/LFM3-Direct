@@ -71,3 +71,17 @@ struct ResidualTail {
   float post[4][32], norm[4][32];            // the norm of the products, and the next one
 };
 static_assert(sizeof(Piece) == kPieceBytes && sizeof(Steps) == 64);
+
+// Prefill (prefill.cc): 128 tokens at once, only products and attention. Its streams consist of pieces of the same size.
+struct Plan {                                // the first piece of a step
+  int32_t op, passes;                        // a pass: 1,024 rows, or 64 tokens of the attention
+  int32_t blocks;                            // products: of 512 columns
+  int32_t keys, first, window;               // attention: pieces of 32 keys; position of the first key minus that of the first token; 0: no window
+};
+enum { kPlanRows, kPlanGated, kPlanAttention };
+struct ColumnPiece {                         // 32 rows x 256 columns, ordered by columns
+  uint16_t scale[8][4][8];                   // [block of 32 columns][8 rows][row], bfloat16
+  uint8_t value[32][4][8][4];                // [8 columns][8 rows][column][8 rows], 4 bits with sign
+};
+constexpr int kResultBytes = 2304;           // a core returns 32 rows of 32 tokens, padded, or x of 32 columns and 64 tokens
+static_assert(sizeof(ColumnPiece) == kPieceBytes);
