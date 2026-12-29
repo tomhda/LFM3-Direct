@@ -13,8 +13,8 @@ FILES = {
     "tokenizer.json": ("https://huggingface.co/LiquidAI/LFM3-1.7B/resolve/f72dfe953f534820b0cbbbff63b003fd2d43ced5/tokenizer.json",
                        "7e226e34bface23ccf6e495d157bf77186c1c30a7659880e1a8994db528c3701"),
 }
-VERSION, ARCHIVE = "v0.1.0", "lfm3-direct-win-x64.zip"
-PREBUILT = (f"https://github.com/tomhda/LFM3-Direct/releases/download/{VERSION}/{ARCHIVE}", "cf5ae49ce318150084d5f6fe498a051774d6d774fdad009a6aff278423022fa4")
+VERSION, ARCHIVE = "v0.2.0", "lfm3-direct-win-x64.zip"
+PREBUILT = (f"https://github.com/tomhda/LFM3-Direct/releases/download/{VERSION}/{ARCHIVE}", "f16f98265b0e5809276fe9e1675f5fcef1a0cce9a4dd36cf41dae2e42bf3bce9")
 RELEASE = BUILD / "release.txt"  # the version of the prebuilt files in build/
 
 
