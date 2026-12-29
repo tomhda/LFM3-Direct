@@ -53,6 +53,12 @@ py -3.12 -m venv .venv
 
 `download.py` fetches the weights and the tokenizer (1.1 GB) and the prebuilt NPU kernels and `engine.dll` from the [releases](https://github.com/tomhda/LFM3-Direct/releases). To compile them yourself, see [Build from source](#build-from-source).
 
+To use speculative decoding, also download the draft model [LFM3-1.7B-DFlash2](https://huggingface.co/LiquidAI/LFM3-1.7B-DFlash2-GGUF) (Q4_0, 232 MB):
+
+```powershell
+.venv\Scripts\python download.py --draft
+```
+
 ## Usage
 
 ```powershell
@@ -67,6 +73,7 @@ Without a question, `chat.py` starts an interactive conversation.
 | Ctrl+C | Stop the answer |
 | Empty line | Exit |
 | `--no-think` | Disable reasoning |
+| `--draft` | Speculative decoding with DFlash2. Faster decode, 0.3–0.5 GB more memory and about twice the CPU load |
 | `--context` | Context length in tokens (default 4096) |
 | `--max-tokens` | Maximum length of an answer, including the reasoning (default: until the context is full) |
 | `--temperature` | Sampling temperature (default 0.1); 0 selects greedy decoding |
@@ -115,4 +122,4 @@ The build needs [Build Tools for Visual Studio](https://visualstudio.microsoft.c
 
 ## License
 
-The code is available under the [MIT License](LICENSE). [NOTICE](NOTICE) lists the third-party code in the prebuilt files. The weights and the tokenizer are distributed by Liquid AI under the [LFM Open License v1.0](https://huggingface.co/LiquidAI/LFM3-1.7B/blob/main/LICENSE).
+The code is available under the [MIT License](LICENSE). [NOTICE](NOTICE) lists the third-party code in the prebuilt files. The weights, the draft model and the tokenizer are distributed by Liquid AI under the [LFM Open License v1.0](https://huggingface.co/LiquidAI/LFM3-1.7B/blob/main/LICENSE).

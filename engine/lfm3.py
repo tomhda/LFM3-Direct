@@ -101,24 +101,29 @@ class Engine:
     # Idle OpenMP threads must sleep: spinning slows the NPU runs.
     os.environ.setdefault("OMP_WAIT_POLICY", "passive")
 
-    def __init__(self, model=ROOT / "local/model.gguf", context=4096, threads=4, drafts=True):
+    def __init__(self, model=ROOT / "local/model.gguf", context=4096, threads=4, drafts=True, draft_model=None):
         try:
             d = self.dll = c.CDLL(str(ROOT / "build/engine.dll"))
         except OSError as e:
             raise RuntimeError("cannot load engine.dll. It needs the NPU driver and the Microsoft Visual C++ Redistributable (x64)") from e
-        if not hasattr(d, "lfm3_follow"):
+        if not hasattr(d, "lfm3_follow_tree"):
             raise RuntimeError("the files in build/ belong to another version: python build.py")
         d.lfm3_error.restype = c.c_char_p
         d.lfm3_open.restype = c.c_void_p
         d.lfm3_open.argtypes = [c.c_char_p, c.c_char_p, c.c_int, c.c_int]
+        d.lfm3_open_draft.restype = c.c_void_p
+        d.lfm3_open_draft.argtypes = [*d.lfm3_open.argtypes, c.c_char_p]
+        d.lfm3_draft.argtypes = [c.c_void_p, c.c_int, c.c_int, c.c_void_p, c.c_void_p, c.c_void_p, c.c_int]
         d.lfm3_step.argtypes = [c.c_void_p, c.c_void_p, c.c_int, c.c_void_p]
         d.lfm3_prompt.argtypes = [c.c_void_p, c.c_void_p, c.c_int]
         d.lfm3_last.argtypes = [c.c_void_p, c.c_void_p, c.c_int, c.c_void_p]
         d.lfm3_follow.argtypes = [c.c_void_p, c.c_void_p, c.c_int, c.c_void_p, c.c_void_p, c.c_int, c.c_void_p, c.c_int, c.c_int, c.c_float, c.c_float, c.c_void_p]
+        d.lfm3_follow_tree.argtypes = d.lfm3_follow.argtypes[:2] + [c.c_void_p] + d.lfm3_follow.argtypes[2:]
         d.lfm3_restore.argtypes = [c.c_void_p, c.c_int, c.c_void_p]
         d.lfm3_reset.argtypes = d.lfm3_close.argtypes = d.lfm3_back.argtypes = [c.c_void_p]
         d.lfm3_times.argtypes = d.lfm3_test.argtypes = d.lfm3_save.argtypes = d.lfm3_second.argtypes = [c.c_void_p, c.c_void_p]
         self.arguments = str(model).encode(), str(ROOT / "build").encode(), context, threads
+        self.draft_model = draft_model and str(draft_model).encode()
         self.recovered, self.failure = 0, None  # how often the NPU had to be opened again, and why the last time
         self._open()
         self.logits = np.empty(VOCAB, np.float32)
@@ -129,7 +134,7 @@ class Engine:
 
     def _open(self):
         for _ in range(2):  # the first run after an NPU error can fail too
-            self.handle = self.dll.lfm3_open(*self.arguments)
+            self.handle = self.dll.lfm3_open_draft(*self.arguments, self.draft_model) if self.draft_model else self.dll.lfm3_open(*self.arguments)
             if self.handle or not self._npu_error():
                 break
         if not self.handle:
@@ -211,11 +216,11 @@ class Engine:
             self.drafts.check(int(ids[0]))
         # Prompts of more than 64 tokens run in a program that rounds its inputs more. The last tokens matter most for
         # the logits, so they run in the program for up to 64 tokens.
-        last = ids[-32 if len(ids) > 65 else -1:].copy()
+        last = ids[-32 if len(ids) > 65 or self.draft_model else -1:].copy()
         ids = ids[:-len(last)]
         self._run(lambda: self.dll.lfm3_prompt(self.handle, ids.ctypes.data, len(ids)), self.tokens)
         self.tokens += ids.tolist()
-        if len(last) == 1:
+        if len(last) == 1 and not self.draft_model:
             return self.step(last[0])
         self._run(lambda: self.dll.lfm3_last(self.handle, last.ctypes.data, len(last), self.logits.ctypes.data), self.tokens)
         self.tokens += last.tolist()
@@ -248,23 +253,40 @@ class Engine:
         self.draft = draft
         return self.logits if want_logits else None
 
-    def follow(self, token, guesses, seen=(), banned=(), temperature=0.0, top_k=50, penalty=1.0, rng=None):
+    def follow(self, token, guesses, seen=(), banned=(), temperature=0.0, top_k=50, penalty=1.0, rng=None, parents=None):
         """Append `token` and the guesses that turn out right. Returns the tokens behind `token`: the right guesses and one more, which is
         not in the context yet. At most 31 guesses.
 
         Every token is drawn from the logits behind the ones before it, as with a step() for each of them.
-        seen: the tokens for the repetition penalty. The guesses count as seen from their place on. banned: tokens that must not come"""
+        seen: the tokens for the repetition penalty. The guesses count as seen from their place on. banned: tokens that must not come
+        parents: the guesses branch. parents[i] is the index of the guess before guess i, or -1 for `token`. At most 15 guesses."""
         ids = token_ids([token, *guesses])
         seen, banned = (np.fromiter(v, np.int32) for v in (seen, banned))
         out, numbers = np.empty(len(ids), np.int32), (rng or np.random.default_rng()).random(len(ids))
         self._drop()
         if self.drafts:
             self.drafts.check(int(token))
-        right = self._run(lambda: self.dll.lfm3_follow(self.handle, ids.ctypes.data, len(ids), out.ctypes.data, seen.ctypes.data, len(seen), banned.ctypes.data,
-                                                       len(banned), top_k, temperature, penalty, numbers.ctypes.data), self.tokens)
+        rest = seen.ctypes.data, len(seen), banned.ctypes.data, len(banned), top_k, temperature, penalty, numbers.ctypes.data
+        if parents is None:
+            right = self._run(lambda: self.dll.lfm3_follow(self.handle, ids.ctypes.data, len(ids), out.ctypes.data, *rest), self.tokens)
+        else:
+            rows = np.array([-1, *(p + 1 for p in parents)], np.int32)
+            if len(rows) != len(ids):
+                raise ValueError("expected one parent for each guess")
+            right = self._run(lambda: self.dll.lfm3_follow_tree(self.handle, ids.ctypes.data, rows.ctypes.data, len(ids), out.ctypes.data, *rest), self.tokens)
         self.steps += 1
-        self.tokens += ids[:right + 1].tolist()
+        self.tokens += [int(token), *out[:right].tolist()]
         return out[:right + 1].tolist()
+
+    def guesses(self, token, most=15, banned=()):
+        """Guesses of the draft model behind `token`, which is not in the context yet: (tokens, parents) for follow().
+
+        There are none at the end of the context, or while the context holds a token from step(): only read() and follow() compute
+        what the draft model needs."""
+        ids, parents = np.empty(15, np.int32), np.empty(15, np.int32)
+        banned = np.fromiter(banned, np.int32)
+        count = self._run(lambda: self.dll.lfm3_draft(self.handle, int(token), most, ids.ctypes.data, parents.ctypes.data, banned.ctypes.data, len(banned)), self.tokens)
+        return ids[:count].tolist(), parents[:count].tolist()
 
     def _raw_step(self, tokens, want_logits):
         ids = np.asarray(tokens, np.int32)

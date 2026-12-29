@@ -1,6 +1,9 @@
 // Float32 arithmetic on 32 lanes, built from bfloat16 products.
 #pragma once
 #include <aie_api/aie.hpp>
+#ifndef ROLLED
+#define ROLLED
+#endif
 
 using B = aie::vector<bfloat16, 32>;
 using F = aie::vector<float, 32>;
@@ -41,7 +44,7 @@ INLINE D inverse_rms(const F &s) {
   const I bits = mean.to_vector<float>().cast_to<int32>();
   const I guess = aie::sub(aie::broadcast<int32, 32>(0x5f3759df), aie::downshift(bits, 1));
   D y = split(acc(guess.cast_to<float>()));
-  for (int i = 0; i < 3; i++) {
+  ROLLED for (int i = 0; i < 3; i++) {
     const D t = split(mul(m, split(mul(y, y))));
     A u = acc(aie::broadcast<float, 32>(1.5f));
     u = aie::msc(u, t.hi, all(0.5f));
@@ -73,7 +76,7 @@ INLINE F sigmoid(const F &g) {
   const F e = aie::add(p.to_vector<float>().cast_to<int32>(), aie::upshift(n, 23)).cast_to<float>();
   const D y = split(plus(acc(e), 1.0f));
   D q = split(plus(mul(y, all(-0.470588f)), 1.41176f));
-  for (int i = 0; i < 3; i++) {
+  ROLLED for (int i = 0; i < 3; i++) {
     A u = acc(aie::broadcast<float, 32>(2.0f));
     const D t = split(mul(y, q));
     u = aie::sub(u, t.hi);

@@ -29,6 +29,7 @@ In decode and in prefill with up to 64 tokens, one NPU run covers everything fro
 | [`npu/graph.py`](../npu/graph.py), [`npu/prompt_graph.py`](../npu/prompt_graph.py), [`npu/prefill_graph.py`](../npu/prefill_graph.py) | Core placement, data movement and instruction streams (mlir-aie) |
 | [`engine/engine.cpp`](../engine/engine.cpp) | GGUF loader, weight layout, XRT runs, attention |
 | [`engine/prefill.h`](../engine/prefill.h) | Host side of the prefill with more than 64 tokens |
+| [`engine/draft.h`](../engine/draft.h) | Host side of the draft model |
 | [`engine/check.h`](../engine/check.h) | Checks of the NPU results |
 | [`engine/lfm3.py`](../engine/lfm3.py) | Python binding |
 
@@ -59,6 +60,17 @@ The logits are bitwise identical to those of single tokens. [`check_two.py`](../
 - The output layer for these tokens is quantized to 4 bits and takes 3 more runs of the same program. The CPU recomputes the largest logits with the Q6_K weights. The weights for these runs take 216 MB.
 - The CPU draws a token at every position with repetition penalty, top-k and temperature, from the logits after the preceding tokens. The predictions are accepted up to the first one that differs from the drawn token. The KV cache and the convolution states continue from the last accepted token.
 - The number of predictions depends on how many were right recently. If they are not expected to save time, `chat.py` uses `Engine.step()`.
+
+### Draft model
+
+With `--draft`, `chat.py` uses speculative decoding with [DFlash2](https://huggingface.co/LiquidAI/LFM3-1.7B-DFlash2), a draft model with 5 layers that predicts a block of 15 tokens in one forward pass. Its inputs are the residuals after layers 2, 6, 10, 18 and 22 of LFM3-1.7B, counted from 0.
+
+- The matrix products, convolutions, feed-forward blocks and RMSNorm of the draft model run on the NPU, in the same xclbin as the forward pass of `Engine.follow()`. The attention runs on the CPU.
+- `Engine.guesses()` arranges the 15 most probable predictions as a tree. `Engine.follow()` verifies all branches in one forward pass and accepts the longest one that matches the drawn tokens.
+- Prefill with up to 64 tokens and `Engine.follow()` extract the residuals on the NPU. Prefill with more than 64 tokens takes them from the CPU, which holds the residual stream there.
+- `chat.py` uses the predictions from repeated text instead when they have recently been right more often.
+
+The accepted tokens do not depend on the predictions: they are the ones that `Engine.follow()` returns without predictions. [`check_draft.py`](../check_draft.py) verifies this.
 
 ### Output layer
 
@@ -93,6 +105,7 @@ The program processes chunks of 128 tokens. A layer takes three runs:
 - Each pair computes the attention of one query head. It reads the keys and values from host memory in blocks of 32 positions. The host writes the number of blocks into the instruction stream before each run. Layers with a sliding window start at the first block of the window.
 - Between two runs, the CPU computes RMSNorm, the residual additions, the short convolutions, RoPE and the sigmoid of the attention gates, and converts the next inputs to bfp16.
 - Up to 4 runs at different steps are in progress. The CPU prepares the next step of one while the NPU computes another. With more than 256 tokens, a run contains up to two chunks.
+- The last layer, a short convolution, only has to leave the states after the last 6 tokens. Runs that do not contain these tokens end with the keys and values of layer 22, or with its output if the draft model needs it. The results do not change.
 - The weights for this program take 809 MB in addition to those of the other programs.
 
 ### Up to 64 tokens

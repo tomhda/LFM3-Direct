@@ -97,8 +97,10 @@ class Prefill {
   // Append tokens. states: for every convolution layer the last 6 tokens, [256 of 8 numbers][6 tokens][8].
   // embed(token, float[2,048]), angles(position), remember(layer, queries to gates, position, angles): what the model does for one token
   // attend(layer, queries to gates, position, kv head, angles, float[2,048]): the attention of its 4 query heads
-  template <class E, class A, class R, class T>
-  void run(const int* tokens, int count, int position, std::vector<float>* states, E embed, A angles, R remember, T attend) {
+  // keep(layer, residual behind it, position, first token, end): 128 tokens from a multiple of 32 on, the ones from the first to the end are new
+  // residuals: keep() needs all of them up to the layer before the last one
+  template <class E, class A, class R, class T, class K>
+  void run(const int* tokens, int count, int position, std::vector<float>* states, E embed, A angles, R remember, T attend, K keep, bool residuals) {
     require(!failed_, "an NPU run failed before: open the engine again");
     failed_ = true;                                                // until the end: after an error, runs may still use the buffers
     waited = 0;
@@ -125,6 +127,12 @@ class Prefill {
       step[u] = 0;
       launch(u, 0, 0);
     };
+    // The last layer only needs the states behind the last 6 tokens, and the layer before it is an attention layer. Units without these tokens
+    // end with its keys and values.
+    const auto last_step = [&](int u) {
+      const Chunk& c = chunks_[u * 2 + units_[u].two];
+      return c.position + c.count > end - 6 ? (kLayers - 1) * 3 : (kLayers - 2) * 3 + (residuals ? 2 : 0);
+    };
     int used = std::min(units, kUnits);
     while (used > 2 && units > used && units % used == 1) used--;  // a last unit alone would leave the NPU idle while the host works
     for (int u = 0; u < used; u++) load(u);
@@ -144,7 +152,7 @@ class Prefill {
           Chunk& c = chunks_[u * 2 + i];
           host(c, at / 3, at % 3, states, remember);
         }
-        const bool done = at == (kLayers - 1) * 3;
+        const bool done = at == last_step(u);
         if (!done) {
           step[u] = at + 1;
           launch(u, (at + 1) / 3, (at + 1) % 3);
@@ -152,6 +160,7 @@ class Prefill {
         for (int i = 0; i <= units_[u].two; i++) {                 // while the NPU works: the next step does not write what this reads
           Chunk& c = chunks_[u * 2 + i];
           check(c, at / 3, at % 3, c.position + c.count == end, attend);
+          if (at % 3 == 2) keep(at / 3, c.residual(), c.position, c.skip, c.count);
         }
         if (done) load(u);
       }

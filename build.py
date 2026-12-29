@@ -18,6 +18,8 @@ ROOT = Path(__file__).resolve().parent
 OUT, WORK, XRT = ROOT / "build", ROOT / "build/npu", LOCAL / "xrt_sdk/xrt"
 XRT_SDK = ("https://github.com/Xilinx/XRT/releases/download/2.21.75/xrt_windows_sdk.zip",
            "ccc244c2c423588972ade76142cdc01049477aaa39a35be97e782b97eb7c5295")
+# source, object file, definitions
+KERNELS = [("lfm3", "lfm3"), ("prefill", "prefill"), *(("prompt", f"prompt{k}", f"-DSECOND={k}", f"-DRUN=run{k}") for k in range(2))]
 # graph, instruction stream, xclbin, arguments of the graph; engine.cpp checks the same numbers.
 # lfm3: chunks between cores, chunks per core, result rounds of a token. prompt: pieces per pair, result groups per core.
 # prefill: the step, chunks of 128 tokens, then the passes of a product or marks for the lengths of the keys.
@@ -31,6 +33,14 @@ STREAMS = [
     ("prompt_graph", "prompt_last", None, 502, 8),
     ("prompt_graph", "follow_last", None, 896, 8),
     ("prompt_graph", "follow_head", None, 680, 88),
+    ("prompt_graph", "tap_middle", None, 985, 19),
+    ("prompt_graph", "tap_last", None, 535, 12),
+    ("prompt_graph", "tap_follow_last", None, 929, 12),
+    ("prompt_graph", "draft_first", None, 73, 11),
+    ("prompt_graph", "draft_middle", None, 404, 11),
+    ("prompt_graph", "draft_last", None, 339, 4),
+    ("prompt_graph", "draft_context", None, 120, 18),
+    ("prompt_graph", "draft_join", None, 97, 15),
     ("prefill_graph", "prefill_convolution", "prefill", "product", 1, 6),
     ("prefill_graph", "prefill_queries", None, "product", 1, 4),
     ("prefill_graph", "prefill_output", None, "product", 1, 2),
@@ -72,10 +82,10 @@ def npu():
     run(sys.executable, ROOT / "npu/product.py", WORK / "product.s")
     run(sys.executable, ROOT / "npu/prefill_product.py", WORK / "prefill.s")
 
-    def kernel(name):
+    def kernel(name, out, *defines):
         # The macro skips the part of the AIE API that needs the headers of Vitis.
         run(peano / "bin/clang++.exe", "-O2", "-std=c++20", "--target=aie2p-none-unknown-elf", "-DNDEBUG", "-D__AIE_API_AIE_ADF_HPP__", "-w",
-            f"-I{mlir_aie / 'include'}", f"-I{WORK}", "-c", ROOT / f"npu/{name}.cc", "-o", WORK / f"{name}.o")
+            f"-I{mlir_aie / 'include'}", f"-I{WORK}", "-c", *defines, ROOT / f"npu/{name}.cc", "-o", WORK / f"{out}.o")
 
     def stream(graph, name, xclbin, *shape):
         (WORK / f"{name}.mlir").write_text(run(sys.executable, ROOT / f"npu/{graph}.py", *shape), encoding="utf-8")
@@ -85,7 +95,7 @@ def npu():
             "--get-npu-insts", f"--npu-insts-name={OUT / name}.bin", f"{name}.mlir", cwd=WORK)
 
     with ThreadPoolExecutor(2) as pool:
-        list(pool.map(kernel, ("lfm3", "prompt", "prefill")))
+        list(pool.map(lambda k: kernel(*k), KERNELS))
         list(pool.map(lambda s: stream(*s), STREAMS))
 
 

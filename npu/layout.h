@@ -60,17 +60,26 @@ struct Piece {
 // A run starts with 8 pieces: the residual and x (float32), 4 groups for each core. The first one holds the list of the steps.
 constexpr int kInitPieces = 8, kInitGroups = 512;  // offset of the two groups in a piece
 struct Steps {
+  int8_t one[64], one_exponent[8], exponent[8], pad[48];  // bfp16 numbers for the kernel: the identity, and the exponent of integers
   int32_t count, op[15];
 };
-enum { kStepConvolution, kStepOutput, kStepFeedForward, kStepAttention };
+// The last four are for the draft model and the values that it needs from this one: see Core in prompt.cc
+enum { kStepConvolution, kStepOutput, kStepFeedForward, kStepAttention, kStepTap, kStepMixIn, kStepMixOutput, kStepMixFeedForward };
+constexpr int kDraftBlocks = 6144 / 512;     // rounds of the feed-forward products of the draft model
 // Pieces after the products of a step
 struct ConvolutionTail {                     // one for 32 of the 128 rows of a pair
   float weight[7][32], state[6][32];         // state: the last 6 tokens before the batch, the oldest first
+  // For each core and token, the 6 tokens before it: 0 to 5 are those before the 16 tokens of the core, 6 to 21 its own.
+  uint8_t before[2][6][16];
 };
 struct ResidualTail {
-  float post[4][32], norm[4][32];            // the norm of the products, and the next one
+  union {
+    float post[4][32];                       // the norm of the products
+    float base[2][4][32];                    // draft model: x = (base[0] + c0) * x + (base[1] + c1) * x of the token before.
+  };                                         // c0 and c1 come from a product, one value for 16 rows
+  float norm[4][32];                         // the next norm
 };
-static_assert(sizeof(Piece) == kPieceBytes && sizeof(Steps) == 64);
+static_assert(sizeof(Piece) == kPieceBytes && sizeof(Steps) == 192);
 
 // Prefill (prefill.cc): 128 tokens at once, only products and attention. Its streams consist of pieces of the same size.
 struct Plan {                                // the first piece of a step

@@ -36,6 +36,7 @@ class Chat:
         self.engine, self.tok, self.args = engine, tok, args
         self.rng = np.random.default_rng(args.seed)
         self.copies = Copies()
+        self.usual = 3.0  # how many guesses of the draft model were right lately
         self.turns = []  # the tokens of each question with its answer
 
     def encode(self, text):
@@ -60,9 +61,14 @@ class Chat:
             guesses = self.copies.draft(self.engine.tokens + [token], limit - count - 1)
             special = [i for i, t in enumerate(guesses) if t in (STOP, THINK, END_THINK)]  # the banned tokens change here
             guesses = guesses[:special[0]] if special else guesses
-            if len(guesses) > 1:
+            draft = self.engine.draft_model
+            if len(guesses) > 1 and (not draft or self.copies.right[self.copies.kind] >= self.usual):
                 new = self.engine.follow(token, guesses, seen, banned(), temperature, TOP_K, PENALTY, self.rng)
                 self.copies.check(len(new) - 1)
+            elif draft:
+                guesses, parents = self.engine.guesses(token, min(15, limit - count - 1), (STOP, THINK, END_THINK))
+                new = self.engine.follow(token, guesses, seen, banned(), temperature, TOP_K, PENALTY, self.rng, parents)
+                self.usual += (len(new) - 1 - self.usual) / 8
             else:
                 new = [sample(self.engine.step(token), seen, banned(), self.rng, temperature)]
 
@@ -132,11 +138,13 @@ def main():
     p.add_argument("--context", type=int, default=4096)
     p.add_argument("--temperature", type=float, default=0.1)
     p.add_argument("--seed", type=int, default=1234)
+    p.add_argument("--draft", action="store_true", help="guess with the draft model DFlash2: faster, needs more memory")
     args = p.parse_args()
-    for name, script in ("local/model.gguf", "download.py"), ("local/tokenizer.json", "download.py"), ("build/engine.dll", "download.py"):
-        if not (ROOT / name).is_file():
+    draft = ROOT / "local/draft.gguf" if args.draft else None
+    for name, script in ("local/model.gguf", "download.py"), ("local/tokenizer.json", "download.py"), ("build/engine.dll", "download.py"), ("local/draft.gguf", "download.py --draft"):
+        if not (ROOT / name).is_file() and (draft or name != "local/draft.gguf"):
             raise SystemExit(f"{name} is missing: python {script}")
-    engine = Engine(context=args.context)
+    engine = Engine(context=args.context, drafts=not draft, draft_model=draft)
     chat = Chat(engine, Tokenizer.from_file(str(ROOT / "local/tokenizer.json")), args)
     if args.question:
         chat.ask(" ".join(args.question))

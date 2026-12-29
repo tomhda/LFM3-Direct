@@ -53,6 +53,12 @@ py -3.12 -m venv .venv
 
 `download.py` は、重みとトークナイザー（1.1 GB）と、ビルド済みの NPU カーネルと `engine.dll`（[リリース](https://github.com/tomhda/LFM3-Direct/releases)）を取得する。自分でコンパイルする手順は「[ソースからのビルド](#ソースからのビルド)」にある。
 
+投機的デコードを使う場合は、ドラフトモデル [LFM3-1.7B-DFlash2](https://huggingface.co/LiquidAI/LFM3-1.7B-DFlash2-GGUF)（Q4_0、232 MB）も取得する。
+
+```powershell
+.venv\Scripts\python download.py --draft
+```
+
 ## 使い方
 
 ```powershell
@@ -67,6 +73,7 @@ py -3.12 -m venv .venv
 | Ctrl+C | 回答を止める |
 | 空行 | 終了する |
 | `--no-think` | 思考モードを無効にする |
+| `--draft` | DFlash2 による投機的デコードを使う。decode が速くなり、メモリが 0.3〜0.5 GB 増え、CPU 負荷は約 2 倍になる |
 | `--context` | コンテキスト長（既定 4096） |
 | `--max-tokens` | 思考を含む 1 回の回答の最大トークン数（既定はコンテキストの上限まで） |
 | `--temperature` | サンプリングの temperature（既定 0.1）。0 で貪欲法になる |
@@ -115,4 +122,4 @@ engine.close()
 
 ## ライセンス
 
-コードは [MIT License](../../LICENSE)。ビルド済みファイルに含まれる第三者のコードは [NOTICE](../../NOTICE) に示す。重みとトークナイザーは、Liquid AI が [LFM Open License v1.0](https://huggingface.co/LiquidAI/LFM3-1.7B/blob/main/LICENSE) で配布している。
+コードは [MIT License](../../LICENSE)。ビルド済みファイルに含まれる第三者のコードは [NOTICE](../../NOTICE) に示す。重み、ドラフトモデル、トークナイザーは、Liquid AI が [LFM Open License v1.0](https://huggingface.co/LiquidAI/LFM3-1.7B/blob/main/LICENSE) で配布している。

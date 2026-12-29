@@ -19,15 +19,16 @@ PIECE, PART, GROUP = 1152, 288, 512  # words, as in layout.h: weights or x of 25
 HALF = PART // 2                     # x of 32 rows and 8 tokens
 DEPTH = 2                            # buffers in the memory tiles
 # address and words of every buffer. x, the weights and the results are in different 16 KB banks.
-FIRST = dict(own0=(0xA00, 6 * GROUP), extra0=(0x3A00, PART), constant0=(0x3E80, 32), steps0=(0x3F00, 16),
-             x00=(0x4000, PIECE), x01=(0x5200, PIECE), x02=(0x6400, PIECE), norm0=(0x7600, 128),
+FIRST = dict(own0=(0xA00, 6 * GROUP), extra0=(0x3A00, PART), constant0=(0x3E80, 48),
+             x00=(0x4000, PIECE), x01=(0x5200, PIECE), x02=(0x6400, PIECE), norm0=(0x7600, 128), factor0=(0x7800, GROUP),
              w0=(0x8000, PIECE), w1=(0x9200, PIECE), w2=(0xA400, PIECE), w3=(0xB600, PIECE), w4=(0xC800, PIECE), h0=(0xDA00, 4 * GROUP))
-SECOND = dict(own1=(0xA00, 6 * GROUP), extra1=(0x3A00, PART), constant1=(0x3E80, 32), steps1=(0x3F00, 16),
-              x10=(0x4000, PIECE), x11=(0x5200, PIECE), x12=(0x6400, PIECE), norm1=(0x7600, 128), hand=(0x7800, 192),
+SECOND = dict(own1=(0xA00, 6 * GROUP), extra1=(0x3A00, PART), constant1=(0x3E80, 48),
+              x10=(0x4000, PIECE), x11=(0x5200, PIECE), x12=(0x6400, PIECE), norm1=(0x7600, 128), hand=(0x7800, GROUP),
               h1=(0x8000, 4 * GROUP), narrow1=(0xA000, 4 * PART), narrow0=(0xB200, 4 * PART),
               y00=(0xC400, PART), y01=(0xC880, PART), y10=(0xCD00, PART), y11=(0xD180, PART), r0=(0xD600, GROUP), r1=(0xDE00, GROUP))
-ORDER = "w0 w1 w2 w3 w4 x{0}0 x{0}1 x{0}2 r{0} y{0}0 y{0}1 hand h{0} own{0} narrow{0} extra{0} norm{0} constant{0} steps{0}"
-is_float = lambda name: name.rstrip("01") in ("h", "own", "norm")
+ORDER = "w0 w1 w2 w3 w4 x{0}0 x{0}1 x{0}2 r{0} y{0}0 y{0}1 hand h{0} own{0} narrow{0} extra{0} norm{0} constant{0}"
+ORDER = [(ORDER + " " + last).format(k).split() for k, last in enumerate(("factor0", "hand"))]  # the second core has no other place left
+is_float = lambda name: name.rstrip("01") in ("h", "own", "norm", "factor")
 # Locks of a tile, as in prompt.cc
 W_FREE, W_DONE, W_FULL, W_SECOND, X_FREE, X_FULL = range(6)                                       # first core. W_DONE: it has used the weights
 R_FREE0, R_FULL0, R_FREE1, R_FULL1, _, _, Y_FREE0, Y_FULL0, Y_FREE1, Y_FULL1, HAND_FREE, HAND_FULL = range(12)  # second core
@@ -40,7 +41,7 @@ with mlir_mod_ctx() as ctx:
         pairs = [[tile(n // 2, 2 + n % 2 * 2 + k) for k in range(2)] for n in range(PAIRS)]
         typed = lambda name, words: (f32 if is_float(name) else i32)(words)
         words = {k: n for k, (_, n) in {**FIRST, **SECOND}.items()}
-        run = external_func("run", inputs=[typed(k, words[k]) for k in ORDER.format(0).split()] + [np.int32], link_with="prompt.o")
+        runs = [external_func(f"run{k}", inputs=[typed(name, words[name]) for name in names], link_with=f"prompt{k}.o") for k, names in enumerate(ORDER)]
 
         def channels(bd, rings):
             """rings: (direction, channel, blocks). blocks: an endless ring of (buffer, offset, words, dimensions, acquire, release);
@@ -123,7 +124,7 @@ with mlir_mod_ctx() as ctx:
             for k, t in enumerate((first, second)):
                 @core(t, stack_size=0xA00)
                 def body():
-                    run(*[data[name] for name in ORDER.format(k).split()], k)
+                    runs[k](*[data[name] for name in ORDER[k]])
 
         for n, (first, second) in enumerate(pairs):
             program(n, first, second)

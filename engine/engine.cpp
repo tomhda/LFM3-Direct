@@ -22,6 +22,7 @@
 #include <numeric>
 #include <random>
 #include <stdexcept>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -57,13 +58,13 @@ std::vector<char> read_file(const std::string& name) {
 // ---------------------------------------------------------------- GGUF
 struct Tensor {
   std::vector<uint64_t> shape;  // shape[0] is the row length
-  uint32_t type = 0;            // 0 F32, 2 Q4_0, 14 Q6_K
+  uint32_t type = 0;            // 0 F32, 2 Q4_0, 8 Q8_0, 14 Q6_K
   const uint8_t* data = nullptr;
 };
 
 class Gguf {
  public:
-  explicit Gguf(const std::string& path) {
+  explicit Gguf(const std::string& path, const std::string& architecture = "lfm3") {
     const HANDLE file = CreateFileW(file_path(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
     require(file != INVALID_HANDLE_VALUE, "cannot open " + path);
     LARGE_INTEGER size;
@@ -80,7 +81,7 @@ class Gguf {
     for (uint64_t i = 0; i < pairs; i++) {
       const auto key = text();
       const auto type = get<uint32_t>();
-      if (key == "general.architecture") require(type == 8 && text() == "lfm3", "not an lfm3 model");
+      if (key == "general.architecture") require(type == 8 && text() == architecture, "not a model for " + architecture);
       else skip(type);
     }
     std::vector<std::pair<Tensor*, uint64_t>> offsets;
@@ -88,6 +89,7 @@ class Gguf {
       Tensor& t = tensors_[text()];
       t.shape.resize(get<uint32_t>());
       for (auto& d : t.shape) d = get<uint64_t>();
+      while (t.shape.size() > 1 && t.shape.back() == 1) t.shape.pop_back();  // some files list four dimensions
       t.type = get<uint32_t>();
       offsets.emplace_back(&t, get<uint64_t>());
     }
@@ -102,9 +104,9 @@ class Gguf {
     require(it != tensors_.end(), "missing tensor " + name);
     const Tensor& t = it->second;
     require(t.type == type && t.shape == shape, "unexpected type or shape: " + name);
-    uint64_t bytes = type == 0 ? 4 : type == 2 ? 18 : 210;  // of a value, of 32 values or of 256 values
+    uint64_t bytes = type == 0 ? 4 : type == 2 ? 18 : type == 8 ? 34 : 210;  // of a value, of 32 values or of 256 values
     for (auto d : shape) bytes *= d;
-    require(bytes / (type == 0 ? 1 : type == 2 ? 32 : 256) <= uint64_t(base_ + end_ - t.data), "truncated GGUF: " + name);
+    require(bytes / (type == 0 ? 1 : type == 2 || type == 8 ? 32 : 256) <= uint64_t(base_ + end_ - t.data), "truncated GGUF: " + name);
     return t;
   }
   std::vector<float> floats(const std::string& name, std::vector<uint64_t> shape) const {
@@ -298,14 +300,18 @@ void pack_piece(const Rows& rows, size_t first, int column, uint8_t* out) {
 }
 
 // ---------------------------------------------------------------- NPU
-enum { kFirst, kMiddle, kLast, kLastNoHead, kPromptFirst, kPromptMiddle, kPromptLast, kFollowLast, kFollowHead, kShapes };
+enum { kFirst, kMiddle, kLast, kLastNoHead, kPromptFirst, kPromptMiddle, kPromptLast, kFollowLast, kFollowHead,
+       kTapMiddle, kTapPromptLast, kTapFollowLast, kDraftFirst, kDraftMiddle, kDraftLast, kDraftContext, kDraftJoin, kShapes };
 struct Shape {
   const char* name;
   int stride, chunks, results;  // the same table is in build.py. Prompts: pieces per pair of cores, groups per core
 };
 constexpr Shape shapes[kShapes] = {{"first", 526, 526, 65}, {"middle", 477, 477, 61}, {"last", 949, 949, 304}, {"last_no_head", 949, 449, 54},
                                    {"prompt_first", 1052, 1052, 19}, {"prompt_middle", 952, 952, 15}, {"prompt_last", 502, 502, 8},
-                                   {"follow_last", 896, 896, 8}, {"follow_head", 680, 680, 88}};
+                                   {"follow_last", 896, 896, 8}, {"follow_head", 680, 680, 88},
+                                   {"tap_middle", 985, 985, 19}, {"tap_last", 535, 535, 12}, {"tap_follow_last", 929, 929, 12},
+                                   {"draft_first", 73, 73, 11}, {"draft_middle", 404, 404, 11}, {"draft_last", 339, 339, 4}, {"draft_context", 120, 120, 18},
+                                   {"draft_join", 97, 97, 15}};
 constexpr size_t result_bytes(int shape) { return size_t(shapes[shape].results) * (shape < kPromptFirst ? kSets * kRoundBytes : 2 * kPairs * kGroupBytes); }
 // The streams of the cores start at multiples of 512 KB, as in graph.py. The NPU reads them about 3% faster than streams that follow each other.
 constexpr size_t kStreamAlign = 512 << 10;
@@ -475,9 +481,14 @@ struct Run {
   xrt::run run, short_run;
   uint8_t* chunk(int core, int index) const { return data + core * stream_bytes(shape) + size_t(index) * kChunkBytes; }
 };
+Steps first_steps() {  // a bfp16 value is its mantissa * 2^(exponent - 133)
+  Steps s{};
+  for (int i = 0; i < 8; i++) s.one[i * 9] = 64, s.one_exponent[i] = 127, s.exponent[i] = int8_t(133);
+  return s;
+}
 struct PromptRun {  // the same stages for a batch of tokens
   int shape = kPromptMiddle;
-  Steps steps{};
+  Steps steps = first_steps();
   std::vector<int> states;  // for each convolution, the first of its 4 tail pieces; they are kStateStride apart
   xrt::bo weights;
   uint8_t* data = nullptr;
@@ -485,6 +496,27 @@ struct PromptRun {  // the same stages for a batch of tokens
   size_t offset(int pair, int index) const { return (size_t(pair) * shapes[shape].stride + index) * kPieceBytes; }
 };
 constexpr int kStateStride = 3 * 8 + 1;
+struct Tree {  // guesses that branch: row 0 is the known token, every other row follows its parent, a row before it
+  int depth[kCoreTokens] = {};
+  __mmask16 below[kCoreTokens] = {};                         // the rows that see this one: itself and those that follow from it
+  uint8_t before[2][kConv - 1][kCoreTokens];                 // see ConvolutionTail
+  Tree() {
+    for (int i = 0; i < 2 * (kConv - 1) * kCoreTokens; i++) before[0][0][i] = static_cast<uint8_t>(i / kCoreTokens % (kConv - 1) + i % kCoreTokens);
+  }
+  Tree(const int* parents, int count) : Tree() {
+    for (int t = 0; t < count; t++) {
+      depth[t] = t ? depth[parents[t]] + 1 : 0;
+      for (int k = kConv - 2, r = t, outside = kConv - 1; k >= 0; k--) {
+        r = r > 0 ? parents[r] : -1;
+        before[0][k][t] = static_cast<uint8_t>(r >= 0 ? kConv - 1 + r : --outside);
+      }
+      for (int r = t;; r = parents[r]) {
+        below[r] |= static_cast<__mmask16>(1u << t);
+        if (r == 0) break;
+      }
+    }
+  }
+};
 enum { kTestConvIn, kTestConvOut, kTestFfn, kTestAttnIn, kTestHead, kTestPrompt, kTestPrefill, kTests };
 struct Angles {
   float cos[2][64], sin[2][64];
@@ -501,8 +533,8 @@ void rotate(float* v, const float* cos, const float* sin) {
 
 class Model {
  public:
-  Model(const std::string& path, const std::string& kernels, int context, int threads) : context_(context), span_((context + 7) / 8 * 8), file_(path), device_(0),
-        npu_(device_, kernels, "lfm3.xclbin", kFirst, kLastNoHead), prompt_npu_(device_, kernels, "prompt.xclbin", kPromptFirst, kFollowHead, kHeadRuns) {
+  Model(const std::string& path, const std::string& kernels, int context, int threads, const std::string& draft = "") : context_(context), span_((context + 7) / 8 * 8), file_(path), device_(0),
+        npu_(device_, kernels, "lfm3.xclbin", kFirst, kLastNoHead), prompt_npu_(device_, kernels, "prompt.xclbin", kPromptFirst, kDraftJoin, kHeadRuns) {
     omp_set_num_threads(threads);
     // Without this, Windows moves the threads of a process in the background to the slower cores.
     PROCESS_POWER_THROTTLING_STATE power{PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0};
@@ -510,9 +542,17 @@ class Model {
     table_ = file_.at("token_embd.weight", 14, {kDim, kVocab}).data;
     norm_ = file_.floats("output_norm.weight", {kDim});
     for (int l = 0; l < kLayers; l++) load(l);
+    if (!draft.empty()) load_draft(draft);
     for (int i = 0; i < kRuns; i++) build(i), build_prompt(i, prompt_runs_[i], false);
     build_prompt(kRuns - 1, follow_last_, true);
     build_head();
+    if (draft_file_) {
+      for (int i = 0; i <= kDraftLayers; i++) build_draft(i, draft_runs_[i]);
+      build_context();
+      for (int i = 0; i < 3; i++) build_join(i);
+      for (auto& d : draft_) d.mix = d.in = d.out = d.ffn_mix = d.gate = d.up = d.down = Rows();
+      for (auto& rows : taps_) rows = Rows();
+    }
     prefill_ = std::make_unique<Prefill>(device_, kernels, layers_, span_, checks);
     // Pairs 32..63 are not rotated in full attention layers (partial rotary factor 0.5).
     for (int i = 0; i < 64; i++) {
@@ -539,6 +579,7 @@ class Model {
   void restore(int position, const float* in) {
     require(position >= 0 && position <= position_, "can only go back");
     position_ = position;
+    known_ = std::min(known_, position), featured_ = std::min(featured_, position), late_to_ = std::min(late_to_, position);
     second_ = nullptr;
     prefill_->forget(position);
     rings([&](Run& run, const Part& part, int c) {
@@ -684,8 +725,10 @@ class Model {
   // Append tokens[0] and the guesses behind it that are right. out[i]: the token drawn behind token i, as if the ones before it had been
   // drawn one by one. Returns how many guesses were right.
   // logits: append all tokens instead, and return the logits of the last one there.
-  int follow(const int* tokens, int count, int* out, const Sampling& how, float* logits = nullptr) {
-    require(count >= 1 && count <= kTokens, "expected 1 to 32 tokens");
+  // parents: the guesses branch. parents[i] is the row before row i. At most 16 rows. out then has the tokens of the accepted branch.
+  int follow(const int* tokens, int count, int* out, const Sampling& how, float* logits = nullptr, const int* parents = nullptr) {
+    require(count >= 1 && count <= (parents ? kCoreTokens : kTokens), "too many tokens");
+    for (int i = 1; parents && i < count; i++) require(parents[i] >= 0 && parents[i] < i, "a guess has to come behind its parent");
     require(position_ + count <= context_, "context is full");
     require(how.temperature >= 0 && how.penalty >= 1 && how.top_k >= 1 && how.top_k + how.banned_count <= 1024, "unexpected sampling parameters");
     for (const auto& [list, n] : {std::pair{tokens, count}, {how.seen, how.seen_count}, {how.banned, how.banned_count}})
@@ -693,7 +736,9 @@ class Model {
     const double begin = now();
     second_ = nullptr;
     Lane& lane = lanes_[0];
-    lane.tokens = tokens, lane.count = count, lane.position = position_;
+    const Tree branches = parents ? Tree(parents, count) : Tree();
+    const Tree* tree = parents ? &branches : nullptr;
+    lane.tokens = tokens, lane.count = count, lane.position = position_, lane.tree = tree;
     embed(lane);
     constexpr size_t kState = 4 * 2 * kGroupFloats;          // the new states of a convolution for one pair
     states_.resize(13 * kPairs * kState);
@@ -704,12 +749,13 @@ class Model {
       PromptRun& run = i == kRuns - 1 ? follow_last_ : prompt_runs_[i];
       size_t convolution = 0;
       for (auto& p : single.parts)
-        if (p.stage.op == kShortConv) load_states(single, p, run, run.states[convolution++], position_);
+        if (p.stage.op == kShortConv) load_states(single, p, run, run.states[convolution++], position_, branches);
       give_inputs(run, lane.h.data(), lane.x.data());
       const double start = now();
       lane.groups = prompt_npu_.execute<float>(run.shape, run.run);
       times[1] += now() - start;
       int at = 0;
+      if (draft_file_ && tap(i) >= 0) add_tap(lane, i, run.shape), at = 4;
       for (size_t c = 0; c < convolution; c++, kept++, at += 4)
         for (int pair = 0; pair < kPairs; pair++) std::memcpy(&states_[(kept * kPairs + pair) * kState], result(lane.groups, run.shape, pair, at, 0), kState * 4);
       if (i < kRuns - 1) attention(layers_[single.parts.back().layer], run.shape, at, lane);
@@ -731,7 +777,7 @@ class Model {
       const int row = static_cast<int>(i) * 8, run = row / (kHeadGroups * 512);
       return _mm256_loadu_ps(eight(groups[run], row - run * kHeadGroups * 512, checked));
     }));
-    int right = 0;
+    int right = 0, rows[kTokens] = {};                       // rows: those of the accepted branch
     if (logits) {
       for (int row = 0; row < kVocab; row += 8) {
         const int run = row / (kHeadGroups * 512);
@@ -741,21 +787,37 @@ class Model {
       right = count - 1;
     } else {
       since_.assign(kVocab, kTokens);
-      for (int i = count - 1; i > 0; i--) since_[tokens[i]] = static_cast<uint8_t>(i);
+      for (int i = count - 1; i > 0; i--) since_[tokens[i]] = tree ? kBranch : static_cast<uint8_t>(i);
       for (int i = 0; i < how.seen_count; i++) since_[how.seen[i]] = 0;
       since_[tokens[0]] = 0;
       for (int i = 0; i < how.banned_count; i++) since_[how.banned[i]] = kBanned;
 #pragma omp parallel for schedule(dynamic)
-      for (int t = 0; t < count; t++) out[t] = draw(groups, t, &lane.y[size_t(t) * kDim], how);
+      for (int t = 0; t < count; t++) out[t] = draw(groups, t, &lane.y[size_t(t) * kDim], how, tokens, tree);
       require(std::all_of(out, out + count, [](int token) { return token >= 0; }), "the NPU returned invalid logits");
-      while (right + 1 < count && out[right] == tokens[right + 1]) right++;
+      if (tree) {
+        for (int next = 1; next < count; next++)
+          if (parents[next] == rows[right] && tokens[next] == out[rows[right]]) rows[++right] = next;
+        for (int i = 1; i <= right; i++) out[i] = out[rows[i]];
+        for (Layer& l : layers_)
+          for (int h = 0; l.attention && h < kKv; h++)
+            for (int i = 1; i <= right; i++)
+              for (auto* list : {&l.keys, &l.values}) {
+                float* at = &(*list)[(size_t(h) * span_ + position_) * kHead];
+                if (rows[i] != i) std::memcpy(at + i * kHead, at + rows[i] * kHead, kHead * 4);
+              }
+      } else {
+        while (right + 1 < count && out[right] == tokens[right + 1]) right++;
+      }
     }
     kept = 0;
     for (auto& run : runs_)
       for (auto& part : run.parts)
         if (part.stage.op == kShortConv) keep_states(run, part, right + 1, position_, [&](int pair, int group, int t) {
           return &states_[(kept * kPairs + pair) * kState] + size_t(group * 2 + t / kCoreTokens) * kGroupFloats;
-        }), kept++;
+        }, tree ? rows : nullptr), kept++;
+    lane.tree = nullptr;
+    if (draft_file_ && featured_ == position_)
+      for (int i = 0; i <= right; i++) keep_feature(lane, tree ? rows[i] : i, featured_++);
     position_ += right + 1;
     prompt_npu_.finish();
     times[0] += now() - begin;
@@ -959,11 +1021,12 @@ class Model {
   // whole: the last run with the residual behind the last layer
   void build_prompt(int index, PromptRun& run, bool whole) {
     const Run& from = runs_[index];
-    run.shape = index == 0 ? kPromptFirst : index < kRuns - 1 ? kPromptMiddle : whole ? kFollowLast : kPromptLast;
+    const int tapped = draft_file_ ? tap(index) : -1;
+    run.shape = index == 0 ? kPromptFirst : index < kRuns - 1 ? (tapped < 0 ? kPromptMiddle : kTapMiddle) : whole ? (tapped < 0 ? kFollowLast : kTapFollowLast) : tapped < 0 ? kPromptLast : kTapPromptLast;
     run.weights = prompt_npu_.buffer(run.offset(kPairs, 0));
     run.data = run.weights.map<uint8_t*>();
     // The last run ends with the states of the last layer: a prompt needs no residual behind them. follow() does, for the output layer.
-    const size_t parts = run.shape == kPromptLast ? 3 : run.shape == kFollowLast ? 5 : from.parts.size();
+    const size_t parts = index < kRuns - 1 ? from.parts.size() : whole ? 5 : 3;
     int at = kInitPieces;
     for (size_t i = 0; i < parts; i++) {
       const Part& p = from.parts[i];
@@ -973,10 +1036,18 @@ class Model {
       int next = at;
 #pragma omp parallel for schedule(static)
       for (int pair = 0; pair < kPairs; pair++) {
-        const int end = fill_prompt(run, p, pair, at);
+        int end = fill_prompt(run, p, pair, at);
+        if (tapped >= 0 && i == 1) {
+          Stream s{run.data + run.offset(pair, 0), pair, end};
+          s.square(taps_[tapped], 0, 4);
+          std::vector<float> norm(p.next_norm, p.next_norm + kDim);
+          s.tail(nullptr, 0, &norm);
+          end = s.at;
+        }
         if (pair == 0) next = end;
       }
       at = next;
+      if (tapped >= 0 && i == 1) run.steps.op[run.steps.count++] = kStepTap;
     }
     require(at == shapes[run.shape].chunks, std::string("the steps do not match build.py: ") + shapes[run.shape].name);
     run.weights.sync(XCL_BO_SYNC_BO_TO_DEVICE);
@@ -1050,6 +1121,7 @@ class Model {
               pack_piece(layer.in, size_t((part * 4 + r) * kPairs + pair) * kRows, c * 2 + half, run.data + run.offset(pair, at++));
         auto* values = reinterpret_cast<ConvolutionTail*>(tail());
         for (int k = 0; k < kConv; k++) std::memcpy(values->weight[k], &layer.conv[size_t(k) * kDim + (r * kPairs + pair) * kRows], kRows * 4);
+        std::memcpy(values->before, Tree().before, sizeof values->before);
       }
       return at;
     }
@@ -1159,8 +1231,9 @@ class Model {
     int count = 0, position = 0, run = 0;
     bool active = false, done = false;  // done: the NPU has finished `run`
     const float* groups = nullptr;
+    const Tree* tree = nullptr;         // of the guesses, if they branch
     Angles angles[kTokens];
-    std::vector<float> h = std::vector<float>(kDim * kTokens), x = h, out = h, y = std::vector<float>(7 * 512 * kTokens);
+    std::vector<float> h = std::vector<float>(kDim * kTokens), x = h, out = h, y = std::vector<float>(7 * 512 * kTokens), sum;  // sum: see add_tap()
   };
   // h and x are ordered like the output of spread().
   void give_inputs(PromptRun& run, const float* h, const float* x) {
@@ -1178,7 +1251,7 @@ class Model {
     PromptRun& run = prompt_runs_[lane.run];
     size_t convolution = 0;
     for (auto& p : single.parts)
-      if (p.stage.op == kShortConv && convolution < run.states.size()) load_states(single, p, run, run.states[convolution++], lane.position);
+      if (p.stage.op == kShortConv && convolution < run.states.size()) load_states(single, p, run, run.states[convolution++], lane.position, Tree());
     give_inputs(run, lane.h.data(), lane.x.data());
   }
   void embed(Lane& lane) {
@@ -1189,7 +1262,7 @@ class Model {
       rms_norm(row, layers_[0].norm.data(), kDim, normal);
       spread(row, t, lane.h.data());
       spread(normal, t, lane.x.data());
-      lane.angles[t] = rotation(lane.position + t);
+      lane.angles[t] = rotation(lane.position + (lane.tree && t < lane.count ? lane.tree->depth[t] : t));
     }
   }
   // The work of the host behind a run: keep the states, compute the attention. Returns false behind the last layer.
@@ -1197,12 +1270,17 @@ class Model {
     Run& single = runs_[lane.run];
     PromptRun& run = prompt_runs_[lane.run];
     int at = 0;
+    if (draft_file_ && tap(lane.run) >= 0) add_tap(lane, lane.run, run.shape), at = 4;
     for (auto& p : single.parts)
       if (p.stage.op == kShortConv) {
         remember_states(single, p, lane.groups, run.shape, at, lane.count, lane.position);
         at += 4;
       }
-    if (run.shape == kPromptLast) return false;
+    if (lane.run == kRuns - 1) {
+      if (draft_file_ && featured_ == lane.position)
+        for (int t = 0; t < lane.count; t++) keep_feature(lane, t, featured_++);
+      return false;
+    }
     attention(layers_[single.parts.back().layer], run.shape, at, lane);
     return true;
   }
@@ -1215,7 +1293,7 @@ class Model {
     const auto next = [&](Lane& lane) {
       lane.active = count > 0;
       if (!lane.active) return;
-      lane.tokens = tokens, lane.count = std::min(count, kTokens), lane.position = position, lane.run = 0;
+      lane.tokens = tokens, lane.count = std::min(count, kTokens), lane.position = position, lane.run = 0, lane.tree = nullptr;
       tokens += lane.count, count -= lane.count, position += lane.count;
       embed(lane), prepare(lane);
     };
@@ -1262,9 +1340,16 @@ class Model {
         }
     };
     copy_states(false);
+    const bool featured = draft_file_ && featured_ == position_;
+    if (featured) {
+      if (late_from_ < late_to_) read_late();
+      late_from_ = position_, late_to_ = featured_ = position_ + count;
+      residuals_.resize(std::max(residuals_.size(), size_t((late_to_ + kTokens - 1) / kTokens - late_from_ / kTokens) * kDraftLayers * kDim * kTokens));
+    }
     prefill_->run(tokens, count, position_, chunk_states_, [&](int token, float* row) { row6(table_ + size_t(token) * kRow6, row); },
                   [&](int position) { return rotation(position); }, [&](Layer& l, const float* y, int position, const Angles& a) { remember(l, y, position, a); },
-                  [&](const Layer& l, const float* y, int position, int kv, const Angles& a, float* out) { attend(l, y, position, 1, kv, &a, out); });
+                  [&](const Layer& l, const float* y, int position, int kv, const Angles& a, float* out) { attend(l, y, position, 1, kv, &a, out); },
+                  [&](int layer, const float* h, int position, int first, int end) { if (featured) keep_residual(layer, h, position, first, end); }, featured);
     position_ += count;
     copy_states(true);
     times[1] += prefill_->waited;
@@ -1273,7 +1358,7 @@ class Model {
 
   // ---------------------------------------------------------------- the output layer of follow()
   static constexpr int kEights = kVocab / 8;                 // 8 rows that follow each other
-  static constexpr uint8_t kBanned = 255;
+  static constexpr uint8_t kBanned = 255, kBranch = 254;     // kBranch: a guess, seen by the rows behind it
   // The residual behind the last layer, normalized: y as float32 for draw(), x for the output layer
   static void gather(const float* groups, int shape, int at, int t, float* row) {  // 2,048 values of a token
     for (int r = 0; r < 4; r++)
@@ -1307,9 +1392,15 @@ class Model {
   }
   // A token behind token t, whose normalized residual is x. The 4-bit weights choose the candidates, their logits come from the 6-bit
   // weights of the file.
-  int draw(const float* const* groups, int t, const float* x, const Sampling& how) const {
+  int draw(const float* const* groups, int t, const float* x, const Sampling& how, const int* tokens, const Tree* tree) const {
+    const auto seen = [&](int row) {
+      if (since_[row] != kBranch) return since_[row] <= t;
+      for (int r = 1; r <= t; r++)
+        if (tokens[r] == row && tree->below[r] >> t & 1) return true;
+      return false;
+    };
     constexpr int kSpare = 14;                               // more candidates than top_k: the 4-bit weights may order them differently
-    const auto weaken = [&](float v, int row) { return since_[row] == kBanned ? -INFINITY : since_[row] > t ? v : v > 0 ? v / how.penalty : v * how.penalty; };
+    const auto weaken = [&](float v, int row) { return since_[row] == kBanned ? -INFINITY : !seen(row) ? v : v > 0 ? v / how.penalty : v * how.penalty; };
     const float* top = &tops_[size_t(t) * kEights];
     __m512 most = _mm512_set1_ps(-INFINITY);
     for (int i = 0; i < kEights; i += 16) most = _mm512_max_ps(most, _mm512_loadu_ps(top + i));
@@ -1339,7 +1430,7 @@ class Model {
     list.resize(std::min<size_t>(list.size(), how.top_k));
     double sum = 0;
     for (const auto& c : list) sum += std::exp((double(c.first) - list[0].first) / how.temperature);
-    double left = how.numbers[t] * sum;
+    double left = how.numbers[tree ? tree->depth[t] : t] * sum;
     for (const auto& c : list)
       if ((left -= std::exp((double(c.first) - list[0].first) / how.temperature)) < 0) return c.second;
     return list.back().second;
@@ -1371,7 +1462,7 @@ class Model {
         const int first = job / (kHeads / 2) * kLanes;
         if (first < count)
           attend_batch(l, &lane.y[size_t(first) * 7 * 512], lane.position + first, std::min(count - first, kLanes), job % (kHeads / 2) * 2, lane.angles + first,
-                       &lane.out[size_t(first) * kDim]);
+                       &lane.out[size_t(first) * kDim], lane.tree);
       }
 #pragma omp for schedule(static)
       for (int t = 0; t < count; t++) spread(&lane.out[size_t(t) * kDim], t, lane.x.data());
@@ -1383,14 +1474,15 @@ class Model {
     times[2] += now() - start;
   }
   // The last 6 convolution states before the batch, from the ring of the single token.
-  void load_states(const Run& single, const Part& part, PromptRun& run, int piece, int position) {
+  void load_states(const Run& single, const Part& part, PromptRun& run, int piece, int position, const Tree& tree) {
     for (int pair = 0; pair < kPairs; pair++) {
       const auto* ring = reinterpret_cast<const float*>(single.chunk(pair, part.tail_chunk) + kTailState);
       for (int r = 0; r < 4; r++) {
         const size_t at = run.offset(pair, piece + r * kStateStride);
         auto* tail = reinterpret_cast<ConvolutionTail*>(run.data + at);
         for (int k = 0; k < kConv - 1; k++) std::memcpy(tail->state[k], ring + (position + 1 + k) % kConv * 128 + r * kRows, kRows * 4);
-        run.weights.sync(XCL_BO_SYNC_BO_TO_DEVICE, sizeof tail->state, at + offsetof(ConvolutionTail, state));
+        std::memcpy(tail->before, tree.before, sizeof tail->before);
+        run.weights.sync(XCL_BO_SYNC_BO_TO_DEVICE, sizeof tail->state + sizeof tail->before, at + offsetof(ConvolutionTail, state));
       }
     }
   }
@@ -1398,12 +1490,14 @@ class Model {
   void remember_states(Run& run, const Part& part, const float* groups, int shape, int group, int count, int position) {
     keep_states(run, part, count, position, [&](int pair, int g, int t) { return result(groups, shape, pair, group + g, t); });
   }
-  // from(pair, group, token): where the states are, for the core of this token
-  template <class F> static void keep_states(Run& run, const Part& part, int count, int position, F from) {
+  // from(pair, group, token): where the states are, for the core of this token. rows: the token of each position, if they do not follow each other
+  template <class F> static void keep_states(Run& run, const Part& part, int count, int position, F from, const int* rows = nullptr) {
     for (int c = 0; c < kPairs; c++) {
       auto* ring = reinterpret_cast<float*>(run.chunk(c, part.tail_chunk) + kTailState);
-      for (int t = std::max(0, count - (kConv - 1)); t < count; t++)
-        for (int e = 0; e < 16; e++) std::memcpy(ring + (position + t) % kConv * 128 + e * 8, from(c, e / 4, t) + unit(t, e % 4), 32);
+      for (int i = std::max(0, count - (kConv - 1)); i < count; i++) {
+        const int t = rows ? rows[i] : i;
+        for (int e = 0; e < 16; e++) std::memcpy(ring + (position + i) % kConv * 128 + e * 8, from(c, e / 4, t) + unit(t, e % 4), 32);
+      }
       flush(ring, kRingFloats * 4);
     }
   }
@@ -1507,12 +1601,19 @@ class Model {
   }
 
   // The tokens from `position` on that attend to position p, as a mask of vector lanes.
-  static __mmask16 visible(const Layer& l, int p, int position, int count) {
+  static __mmask16 visible(const Layer& l, int p, int position, int count, const Tree* tree) {
+    if (tree) {
+      if (p >= position) return tree->below[p - position];
+      if (!l.sliding || p >= position - kWindow + kCoreTokens) return static_cast<__mmask16>((1u << count) - 1);
+      unsigned rows = 0;
+      for (int t = 0; t < count; t++) rows |= unsigned(tree->depth[t] < p - position + kWindow) << t;
+      return static_cast<__mmask16>(rows);
+    }
     const int from = std::max(0, p - position), to = l.sliding ? std::min(count, p - position + kWindow) : count;
     return static_cast<__mmask16>(((1u << to) - 1) & ~((1u << from) - 1));
   }
   // attend() for up to 16 tokens and the query heads `head` and `head` + 1. Lane t of a vector belongs to token t.
-  void attend_batch(const Layer& l, const float* y, int position, int count, int head, const Angles* angles, float* out) const {
+  void attend_batch(const Layer& l, const float* y, int position, int count, int head, const Angles* angles, float* out, const Tree* tree) const {
     constexpr int kPair = 2, kKeys = 6, kBlock = 48;  // a block of keys or values fits the L1 cache
     const int first = l.sliding ? std::max(0, position + 1 - kWindow) : 0, n = position + count - first;
     const size_t base = (size_t(head / (kHeads / kKv)) * span_ + first) * kHead;
@@ -1548,10 +1649,10 @@ class Model {
     for (int h = 0; h < kPair; h++) {
       const __m512 scale = _mm512_set1_ps(0.0883883476f);  // 1 / sqrt(128)
       __m512 top = _mm512_set1_ps(-INFINITY), total = _mm512_setzero_ps();
-      for (int p = 0; p < n; p++) top = _mm512_mask_max_ps(top, visible(l, first + p, position, count), top, _mm512_mul_ps(score[size_t(p) * kPair + h], scale));
+      for (int p = 0; p < n; p++) top = _mm512_mask_max_ps(top, visible(l, first + p, position, count, tree), top, _mm512_mul_ps(score[size_t(p) * kPair + h], scale));
       for (int p = 0; p < n; p++) {
         __m512& s = score[size_t(p) * kPair + h];
-        s = _mm512_maskz_mov_ps(visible(l, first + p, position, count), exp16(_mm512_fmsub_ps(s, scale, top)));
+        s = _mm512_maskz_mov_ps(visible(l, first + p, position, count, tree), exp16(_mm512_fmsub_ps(s, scale, top)));
         total = _mm512_add_ps(total, s);
       }
       _mm512_store_ps(sum[h], total);
@@ -1725,6 +1826,7 @@ class Model {
       require(test_error[i] < (i == kTestPrefill ? 0.1 : 1e-2), "NPU result " + std::to_string(i) + " differs from the reference: " + std::to_string(test_error[i]));
   }
 
+#include "draft.h"
   int context_, span_, position_ = 0;  // span_: positions in the keys and values of a head, a multiple of 8
   const Block* second_ = nullptr;  // the output layer of the second token of the last step
   float second_h_[kDim];
@@ -1779,6 +1881,18 @@ API int lfm3_prompt(void* m, const int* tokens, int count) {
 }
 API int lfm3_last(void* m, const int* tokens, int count, float* logits) {
   return guard([&] { return static_cast<Model*>(m)->follow(tokens, count, nullptr, {nullptr, nullptr, 0, 0, 1, 0, 1, nullptr}, logits); }, -1);
+}
+API void* lfm3_open_draft(const char* path, const char* kernels, int context, int threads, const char* draft) {
+  return guard([&]() -> void* { return new Model(path, kernels, context, threads, draft); }, nullptr);
+}
+API int lfm3_draft(void* m, int token, int most, int* tokens, int* parents, const int* banned, int banned_count) {
+  return guard([&] { return static_cast<Model*>(m)->draft(token, most, tokens, parents, {banned, size_t(banned_count)}); }, -1);
+}
+API int lfm3_follow_tree(void* m, const int* tokens, const int* parents, int count, int* out, const int* seen, int seen_count, const int* banned, int banned_count,
+                         int top_k, float temperature, float penalty, const double* numbers) {
+  return guard([&] {
+    return static_cast<Model*>(m)->follow(tokens, count, out, {seen, banned, seen_count, banned_count, top_k, temperature, penalty, numbers}, nullptr, parents);
+  }, -1);
 }
 API int lfm3_follow(void* m, const int* tokens, int count, int* out, const int* seen, int seen_count, const int* banned, int banned_count, int top_k,
                     float temperature, float penalty, const double* numbers) {
