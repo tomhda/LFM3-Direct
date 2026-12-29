@@ -72,6 +72,13 @@ The number of tokens before the end of the prompt selects one of two programs, e
 
 The tokens at the end run in a forward pass that returns the logits. With up to 65 new tokens, this is the decode path with the last token. With 66 or more, it is the forward pass of `Engine.follow()` with the last 32 tokens: prefill with more than 64 tokens rounds the inputs of matrix products more, and errors at the end of the prompt affect the logits most.
 
+The table compares this with running only the last token through the decode path. The accuracy columns compare the logits of the choices A to D in 302 JMMLU questions with a float32 computation of the same weights. The error is computed after subtracting the mean of the four logits.
+
+| End of the prompt | Error of the logits of A to D (mean RMS) | Choice differs from float32 | Prefill time (512 / 1,024 / 3,500 tokens) |
+|---|---:|---:|---:|
+| Last token through the decode path | 0.083 | 7 / 302 | 83 / 134 / 456 ms |
+| Last 32 tokens in the forward pass of `Engine.follow()` | 0.033 | 3 / 302 | 93 / 149 / 479 ms |
+
 ### More than 64 tokens
 
 The program processes chunks of 128 tokens. A layer takes three runs:
@@ -124,7 +131,7 @@ Errors are relative to the typical size of the sum. The largest values come from
 
 If an error exceeds its limit or a run fails, `Engine` opens the NPU again, processes the tokens in the context again and repeats the call, up to twice. `Engine.recovered` counts these recoveries.
 
-In a test that shifted the weights of one pair of cores, the first forward pass detected all 100 cases. After recovery, the next 24 tokens were identical to those without the error in all 8 cases. A recovery took 2.3 s, or 14 s after a timeout of the NPU. In decode and in prefill with up to 64 tokens, the verified projection is the last matrix product of each NPU run; the other products of the run are not verified. In longer prompts, an error that affects a single pair and only tokens before the last 128 can remain undetected.
+In a test that shifted the weights of one pair of cores, the first forward pass detected all 100 cases. After recovery, the next 24 tokens were identical to those without the error in all 8 cases. A recovery took 2.3 s, or 14 s after a timeout of the NPU. The verification adds 6% to the prefill time with 512 tokens and at most 2% with 128, 1,024 and 3,500 tokens. In decode and in prefill with up to 64 tokens, the verified projection is the last matrix product of each NPU run; the other products of the run are not verified. In longer prompts, an error that affects a single pair and only tokens before the last 128 can remain undetected.
 
 ## Numerics
 
@@ -147,16 +154,28 @@ When it loads a model, the engine compares every stage of the first NPU run and 
 | Decode only | All 744 positions | 734 / 744 | | 0.21–0.24 (every 8th position) |
 | `Engine.follow()` | 232 generated tokens, passed as predictions | 232 / 232 | | |
 | Prefill, then decode | 195 positions from the end of the prompts with 19–30 tokens | 195 / 195 | 0.0010 | 0.23 |
-| Prefill, then decode | 41 positions from the end of the prompt with 442 tokens | 41 / 41 | 0.0055 | 0.21 |
-| Prefill, 100 tokens at a time | Every 100th position up to 4,000, and 40 generated tokens | 78 / 80 | 0.0069 | 0.25 |
+| Prefill, then decode | 41 positions from the end of the prompt with 442 tokens | 41 / 41 | 0.0049 | 0.21 |
+| Prefill, 100 tokens at a time | Every 100th position up to 4,000, and 40 generated tokens | 78 / 80 | 0.0058 | 0.16 |
 
-Errors are medians per prompt. Most of the error of all logits comes from the 2-bit approximation of the logits that are not recomputed.
+Errors are medians per prompt. Most of the error of all logits comes from the approximation of the logits that are not recomputed. It uses 2-bit weights of the output layer, and 4-bit weights in `Engine.follow()` and at the end of a prefill with 66 tokens or more.
 
-The rows with 442 and 4,000 tokens are for a prompt whose last token alone runs through the decode path.
-
-Prefill with more than 64 tokens is less accurate than with up to 64 tokens, because the inputs of its matrix products have 8-bit mantissas. At the two positions with a different argmax, the reference logits of the two tokens differ by 0.38 and 0.45. One of them, position 4,003, has the largest error of the 50 largest logits: 0.20, and 0.08–0.28 if the context is processed in parts of other sizes. The error at the other positions is at most 0.08.
+Prefill with more than 64 tokens is less accurate than with up to 64 tokens, because the inputs of its matrix products have 8-bit mantissas. At the two positions with a different argmax, the reference logits of the two tokens differ by 0.75 and 0.45. The largest error of the 50 largest logits is 0.010 with the 442-token prompt and 0.13 in the context of 4,000 tokens.
 
 The prefill test first processes other tokens and returns to a saved state, which covers context reuse. All 10 differences with decode only are in the 442-token prompt. In that prompt, rounding only the inputs of matrix products to bfloat16 in transformers changes the argmax at 7 positions, with a median relative L2 error of 0.0039.
+
+### Benchmarks
+
+The table compares the number of correct answers with the original model without quantization: the BF16 weights of LFM3-1.7B, computed by transformers in float32. Greedy decoding, no repetition penalty, reasoning disabled.
+
+| Benchmark | Questions | Original model | LFM3-Direct | Difference (95% confidence interval) |
+|---|---:|---:|---:|---:|
+| JMMLU | 1,508 | 537 (35.6%) | 559 (37.1%) | +1.5 points (−0.4 to +3.3) |
+| GSM8K | 150 | 116 (77.3%) | 115 (76.7%) | −0.7 points (−6.4 to +5.1) |
+
+- **JMMLU**: every fifth of the 7,536 test questions, without examples. The answer is the choice from A to D with the largest logit. On all 7,536 questions, LFM3-Direct answers 2,904 correctly (38.5%).
+- **GSM8K**: the first 150 test questions. The last number of an answer of up to 512 tokens is graded.
+
+Neither difference is statistically significant. The lower end of the interval for JMMLU is −0.4 points. The interval for GSM8K is wide because of the small number of questions.
 
 ## Performance
 
@@ -164,70 +183,53 @@ Measured on a Ryzen AI 7 PRO 350 with 32 GB of memory, Windows 11 and NPU driver
 
 ### Comparison
 
-Medians of 4 rounds. The rounds with 3,500 tokens compare LFM3-Direct and FastFlowLM. In every round the four engines ran one after another in rotated order with the same prompts, greedy decoding, 128 generated tokens, reasoning disabled and a context length of 4,096. Each run started a new process and processed a short prompt first. The ranges are in parentheses.
+Medians of 4 runs with the ranges in parentheses. All engines had the same prompts, greedy decoding, 128 generated tokens, reasoning disabled and a context length of 4,096. Each run started a new process and processed a short prompt first. FastFlowLM and llama.cpp ran one after another in rotated order. LFM3-Direct ran on another day, each time after the CPU had cooled to 60 °C or less.
 
 **Prefill (s)**
 
-| Prompt tokens | LFM3-Direct v0.1.0 (NPU) | FastFlowLM (NPU) | llama.cpp (CPU) | llama.cpp (GPU) |
+| Prompt tokens | LFM3-Direct v0.2.0 (NPU) | FastFlowLM (NPU) | llama.cpp (CPU) | llama.cpp (GPU) |
 |---:|---:|---:|---:|---:|
-| 64 | 0.051 (0.051–0.061) | 0.494 (0.472–0.522) | 0.269 (0.241–0.296) | 0.172 (0.166–0.201) |
-| 128 | 0.080 (0.080–0.083) | 0.459 (0.451–0.464) | 0.517 (0.434–0.579) | 0.192 (0.189–0.209) |
-| 256 | 0.149 (0.145–0.152) | 0.458 (0.450–0.462) | 0.971 (0.783–1.059) | 0.366 (0.334–0.404) |
-| 512 | 0.286 (0.281–0.372) | 0.580 (0.572–0.587) | 1.919 (1.778–2.004) | 0.592 (0.532–0.598) |
-| 1,024 | 0.597 (0.587–0.692) | 0.800 (0.788–0.804) | 3.880 (3.239–4.061) | 1.171 (1.125–1.411) |
-| 2,048 | 1.458 (1.307–1.585) | 1.261 (1.232–1.273) | 7.906 (6.883–8.207) | 1.984 (1.825–2.001) |
-| 3,500 | 2.974 (2.939–3.017) | 2.328 (2.325–2.355) |  |  |
+| 64 | 0.046 (0.044–0.047) | 0.494 (0.472–0.522) | 0.269 (0.241–0.296) | 0.172 (0.166–0.201) |
+| 128 | 0.057 (0.054–0.058) | 0.459 (0.451–0.464) | 0.517 (0.434–0.579) | 0.192 (0.189–0.209) |
+| 256 | 0.067 (0.067–0.068) | 0.458 (0.450–0.462) | 0.971 (0.783–1.059) | 0.366 (0.334–0.404) |
+| 512 | 0.092 (0.090–0.094) | 0.580 (0.572–0.587) | 1.919 (1.778–2.004) | 0.592 (0.532–0.598) |
+| 1,024 | 0.143 (0.141–0.146) | 0.800 (0.788–0.804) | 3.880 (3.239–4.061) | 1.171 (1.125–1.411) |
+| 2,048 | 0.266 (0.262–0.288) | 1.261 (1.232–1.273) | 7.906 (6.883–8.207) | 1.984 (1.825–2.001) |
+| 3,500 | 0.461 (0.457–0.467) | 2.328 (2.325–2.355) |  |  |
 
 **Decode (tok/s)**
 
-| Prompt tokens | LFM3-Direct v0.1.0 (NPU) | FastFlowLM (NPU) | llama.cpp (CPU) | llama.cpp (GPU) |
+| Prompt tokens | LFM3-Direct v0.2.0 (NPU) | FastFlowLM (NPU) | llama.cpp (CPU) | llama.cpp (GPU) |
 |---:|---:|---:|---:|---:|
-| 64 | 60.2 (57.2–60.9) | 42.6 (41.5–43.6) | 37.5 (35.9–48.5) | 56.5 (51.6–60.3) |
-| 128 | 59.9 (55.5–60.5) | 43.0 (42.1–44.3) | 36.8 (35.3–46.2) | 48.1 (46.6–50.2) |
-| 256 | 60.0 (56.4–60.4) | 42.6 (41.6–43.9) | 35.8 (35.2–44.5) | 59.9 (52.7–60.6) |
-| 512 | 58.1 (52.1–59.3) | 42.4 (41.3–43.8) | 35.7 (34.7–41.6) | 55.1 (49.9–62.6) |
-| 1,024 | 56.3 (53.8–57.4) | 41.9 (40.7–42.7) | 34.6 (34.3–41.1) | 52.4 (49.3–55.9) |
-| 2,048 | 53.4 (49.9–53.9) | 40.6 (38.9–41.5) | 33.5 (33.0–38.0) | 49.1 (44.4–51.7) |
-| 3,500 | 46.6 (46.2–49.2) | 39.5 (39.2–41.0) |  |  |
+| 64 | 79.7 (77.9–80.8) | 42.6 (41.5–43.6) | 37.5 (35.9–48.5) | 56.5 (51.6–60.3) |
+| 128 | 89.6 (87.8–90.6) | 43.0 (42.1–44.3) | 36.8 (35.3–46.2) | 48.1 (46.6–50.2) |
+| 256 | 90.9 (89.6–91.6) | 42.6 (41.6–43.9) | 35.8 (35.2–44.5) | 59.9 (52.7–60.6) |
+| 512 | 82.1 (81.6–82.3) | 42.4 (41.3–43.8) | 35.7 (34.7–41.6) | 55.1 (49.9–62.6) |
+| 1,024 | 82.3 (81.6–82.7) | 41.9 (40.7–42.7) | 34.6 (34.3–41.1) | 52.4 (49.3–55.9) |
+| 2,048 | 78.5 (78.4–79.1) | 40.6 (38.9–41.5) | 33.5 (33.0–38.0) | 49.1 (44.4–51.7) |
+| 3,500 | 69.0 (68.6–69.1) | 39.5 (39.2–41.0) |  |  |
 
 **CPU load (cores)**
 
-| Prompt tokens | LFM3-Direct v0.1.0 (NPU) | FastFlowLM (NPU) | llama.cpp (CPU) | llama.cpp (GPU) |
+| Prompt tokens | LFM3-Direct v0.2.0 (NPU) | FastFlowLM (NPU) | llama.cpp (CPU) | llama.cpp (GPU) |
 |---:|---:|---:|---:|---:|
-| 64 | <0.1 | 0.9 | 4.5 | 0.5 |
-| 128 | 0.1 | 0.2 | 4.7 | 0.5 |
-| 256 | 0.1 | 0.2 | 5.0 | 1.1 |
-| 512 | 0.2 | 0.2 | 5.5 | 0.9 |
-| 1,024 | 0.3 | 0.3 | 6.1 | 1.2 |
-| 2,048 | 0.8 | 0.4 | 6.7 | 1.2 |
-| 3,500 | 1.0 | 0.3 |  |  |
+| 64 | 0.5 | 0.9 | 4.5 | 0.5 |
+| 128 | 0.5 | 0.2 | 4.7 | 0.5 |
+| 256 | 0.6 | 0.2 | 5.0 | 1.1 |
+| 512 | 0.6 | 0.2 | 5.5 | 0.9 |
+| 1,024 | 0.7 | 0.3 | 6.1 | 1.2 |
+| 2,048 | 0.9 | 0.4 | 6.7 | 1.2 |
+| 3,500 | 1.1 | 0.3 |  |  |
 
 - **CPU load** is the CPU time of the process during prefill and decode, divided by the elapsed time.
-- **FastFlowLM** ran `lfm3:1.7b` through `flm serve` with `--prefix-slots 0`. The values are `prefill_duration_ttft` and `decoding_speed_tps` from the API response. It processes prompts below 128 tokens on the CPU.
+- **FastFlowLM** 1.0.17 ran `lfm3:1.7b` through `flm serve` with `--prefix-slots 0`. The values are `prefill_duration_ttft` and `decoding_speed_tps` from the API response. It processes prompts below 128 tokens on the CPU.
 - **llama.cpp** b13721 ran the same GGUF file through `llama-server` with `cache_prompt` disabled. The values are `timings` from the API response. The CPU run used 4 threads for decode and 8 for prefill, the fastest of three settings. The GPU run used the Vulkan backend on the integrated Radeon 860M with all layers offloaded.
-- **LFM3-Direct** values are the time of `Engine.read()` and the rate of `Engine.step()`.
+- **LFM3-Direct** values are the time of `Engine.read()` and the rate of `Engine.step()`. They include correct predictions of the next token: 128 tokens took 101–120 forward passes.
 - Windows execution speed throttling was disabled for all processes. The Windows power plan was Balanced on AC power.
-
-Prefill in v0.1.0 includes attention on the CPU, which grows with the square of the prompt length. With 2,048 tokens or more, FastFlowLM has a shorter prefill time than v0.1.0.
-
-### Prefill by length
-
-Time of `Engine.read()` with this version until the logits of the last token are available. Medians of 7 runs with the ranges in parentheses.
-
-| Prompt tokens | Time (s) |
-|---:|---:|
-| 32 | 0.032 (0.031–0.033) |
-| 64 | 0.044 (0.042–0.044) |
-| 128 | 0.057 (0.055–0.058) |
-| 256 | 0.070 (0.069–0.074) |
-| 512 | 0.100 (0.095–0.103) |
-| 1,024 | 0.153 (0.150–0.158) |
-| 2,048 | 0.286 (0.283–0.290) |
-| 3,500 | 0.493 (0.483–0.510) |
 
 ### Decode by context length
 
-Time of one forward pass in ms. Averages of 40 passes at each position, measured twice, with a newer version than v0.1.0 in the comparison above.
+Time of one forward pass in ms. Averages of 40 passes at each position, measured twice, with a version before v0.2.0.
 
 | Position | One token | Two tokens | NPU | Attention (one token) | Attention (two tokens) |
 |---:|---:|---:|---:|---:|---:|
