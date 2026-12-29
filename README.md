@@ -28,9 +28,9 @@ Ryzen AI 7 PRO 350 (Radeon 860M), NPU power mode Performance. With the power mod
 | Document, 1,024 tokens | Summary, 200 tokens | 2.38 s<br>89 tok/s | **1.62 s**<br>135 tok/s | 2.88 s<br>73 tok/s | 5.51 s<br>43 tok/s | 6.33 s<br>38 tok/s |
 | Document, 3,500 tokens | Summary, 200 tokens | 3.04 s<br>76 tok/s | **2.80 s**<br>85 tok/s | 3.27 s<br>72 tok/s | 7.68 s<br>40 tok/s | 8.07 s<br>40 tok/s |
 | Text to correct, 416 tokens | 380 tokens | 0.79 s<br>529 tok/s | **0.67 s**<br>641 tok/s | 2.23 s<br>176 tok/s | 9.43 s<br>43 tok/s | 10.56 s<br>38 tok/s |
-| Code to edit, 986 tokens | 900 tokens | **0.95 s**<br>1,110 tok/s | **0.96 s**<br>1,100 tok/s | 4.73 s<br>196 tok/s | 22.08 s<br>42 tok/s | 15.51 s<br>62 tok/s |
+| Code to rewrite, 986 tokens | 900 tokens | **0.95 s**<br>1,110 tok/s | **0.96 s**<br>1,100 tok/s | 4.73 s<br>196 tok/s | 22.08 s<br>42 tok/s | 15.51 s<br>62 tok/s |
 
-Averages of 2 runs with greedy decoding, no repetition penalty and reasoning disabled. The average CPU load was 0.8 cores for LFM3-Direct, 1.4 cores with DFlash2 and 0.1 cores for Artlite. LFM3-Direct + DFlash2 uses speculative decoding ([`--draft`](#usage)). FastFlowLM is `lfm3:1.7b`; FastFlowLM + DSpark is `lfm3-dspark:1.7b`, which uses speculative decoding. FastFlowLM times are based on the durations returned by its API. Runs with an answer shorter than 200 tokens are scaled to 200 tokens.
+Averages of 2 runs with greedy decoding, no repetition penalty and reasoning disabled. The average CPU load was 0.8 cores for LFM3-Direct, 1.4 cores with DFlash2 and 0.1 cores for Artlite. LFM3-Direct + DFlash2 uses speculative decoding ([`--draft`](#usage)). FastFlowLM is `lfm3:1.7b`; FastFlowLM + DSpark is `lfm3-dspark:1.7b`, which uses speculative decoding. FastFlowLM times are based on the durations returned by its API. Runs with an answer shorter than 200 tokens are scaled to 200 tokens. In "Code to rewrite", LFM3-Direct returned the code without the requested renaming, so this row shows the speed of writing 900 tokens of existing code.
 
 [Results by prompt length, context length and type of answer](docs/how-it-works.md#performance) · [Accuracy against transformers](docs/how-it-works.md#accuracy)
 

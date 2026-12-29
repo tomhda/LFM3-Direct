@@ -28,9 +28,9 @@ Ryzen AI 7 PRO 350（Radeon 860M）、NPU の電源モード Performance。LFM3-
 | 1,024 トークンの文書 | 要約 200 トークン | 2.38 秒<br>89 tok/s | **1.62 秒**<br>135 tok/s | 2.88 秒<br>73 tok/s | 5.51 秒<br>43 tok/s | 6.33 秒<br>38 tok/s |
 | 3,500 トークンの文書 | 要約 200 トークン | 3.04 秒<br>76 tok/s | **2.80 秒**<br>85 tok/s | 3.27 秒<br>72 tok/s | 7.68 秒<br>40 tok/s | 8.07 秒<br>40 tok/s |
 | 416 トークンの文章の修正 | 380 トークン | 0.79 秒<br>529 tok/s | **0.67 秒**<br>641 tok/s | 2.23 秒<br>176 tok/s | 9.43 秒<br>43 tok/s | 10.56 秒<br>38 tok/s |
-| 986 トークンのコードの修正 | 900 トークン | **0.95 秒**<br>1,110 tok/s | **0.96 秒**<br>1,100 tok/s | 4.73 秒<br>196 tok/s | 22.08 秒<br>42 tok/s | 15.51 秒<br>62 tok/s |
+| 986 トークンのコードの書き写し | 900 トークン | **0.95 秒**<br>1,110 tok/s | **0.96 秒**<br>1,100 tok/s | 4.73 秒<br>196 tok/s | 22.08 秒<br>42 tok/s | 15.51 秒<br>62 tok/s |
 
-貪欲法、繰り返しペナルティなし、思考モード無効で測定した 2 回の平均。平均の CPU 負荷は、LFM3-Direct が 0.8 コア、DFlash2 の使用時が 1.4 コア、Artlite が 0.1 コア。LFM3-Direct + DFlash2 は投機的デコードを使う（[`--draft`](#使い方)）。FastFlowLM は `lfm3:1.7b`、FastFlowLM + DSpark は投機的デコードを使う `lfm3-dspark:1.7b`。FastFlowLM の値は API が返す時間から求めた。回答が 200 トークンより短い回は、200 トークンの時間に換算した。
+貪欲法、繰り返しペナルティなし、思考モード無効で測定した 2 回の平均。平均の CPU 負荷は、LFM3-Direct が 0.8 コア、DFlash2 の使用時が 1.4 コア、Artlite が 0.1 コア。LFM3-Direct + DFlash2 は投機的デコードを使う（[`--draft`](#使い方)）。FastFlowLM は `lfm3:1.7b`、FastFlowLM + DSpark は投機的デコードを使う `lfm3-dspark:1.7b`。FastFlowLM の値は API が返す時間から求めた。回答が 200 トークンより短い回は、200 トークンの時間に換算した。「コードの書き写し」では、LFM3-Direct は指示された改名をせずに元のコードを返した。この行は、既存のコード 900 トークンを書き出す速さを示す。
 
 [プロンプト長、コンテキスト長、回答の種類ごとの結果](how-it-works.md#性能) · [transformers との精度の比較](how-it-works.md#精度)
 
