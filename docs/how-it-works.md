@@ -86,7 +86,7 @@ The tokens at the end run in a forward pass that returns the logits. With up to 
 
 The table compares this with running only the last token through the decode path. The accuracy columns compare the logits of the choices A to D in 302 JMMLU questions with a float32 computation of the same weights. The error is computed after subtracting the mean of the four logits.
 
-| End of the prompt | Error of the logits of A to D (mean RMS) | Choice differs from float32 | Prefill time (512 / 1,024 / 3,500 tokens) |
+| End of the prompt | Error of the logits of A to D (mean RMS) | Choice differs from float32 | Prefill time before v0.3.0 (512 / 1,024 / 3,500 tokens) |
 |---|---:|---:|---:|
 | Last token through the decode path | 0.083 | 7 / 302 | 83 / 134 / 456 ms |
 | Last 32 tokens in the forward pass of `Engine.follow()` | 0.033 | 3 / 302 | 93 / 149 / 479 ms |
@@ -190,6 +190,19 @@ The table compares the number of correct answers with the original model without
 
 Neither difference is statistically significant. The lower end of the interval for JMMLU is −0.4 points. The interval for GSM8K is wide because of the small number of questions.
 
+**With DFlash2.** `Engine.follow()` computes the tokens of the answer instead of `Engine.step()`. The predictions do not affect which tokens are drawn. The two programs round differently, so the answers can differ.
+
+| Benchmark | Answers | Without DFlash2 | With DFlash2 | Difference (95% confidence interval) |
+|---|---:|---:|---:|---:|
+| JMMLU | 1,508 | 559 (37.1%) | 559 (37.1%) | 0 |
+| GSM8K | 150 | 115 (76.7%) | 114 (76.0%) | −0.7 points (−3.6 to +2.3) |
+| GSM8K, reasoning enabled | 300 | 283 (94.3%) | 275 (91.7%) | −2.7 points (−5.7 to +0.4) |
+
+- **JMMLU** only uses the logits after the prompt, which are the same.
+- **GSM8K with reasoning** uses the default sampling settings of `chat.py`, two random seeds for each of the 150 questions and up to 3,000 tokens per answer. The reasoning did not end within this limit in 6 answers without and 13 answers with DFlash2. They count as wrong.
+
+The differences are not statistically significant. At 10,306 positions of answers with reasoning, the average total variation distance between the sampling probabilities and those of a float32 computation with the same weights is 0.0022 for `Engine.step()` and 0.0015 for `Engine.follow()`.
+
 ## Performance
 
 Measured on a Ryzen AI 7 PRO 350 with 32 GB of memory, Windows 11 and NPU driver 32.0.20102.4480. The NPU power mode is Performance unless a table states Default.
@@ -277,6 +290,27 @@ Speed of `chat.py` in tok/s for 17 questions with temperature 0.1 and reasoning 
 | Summaries, prompts of 1,028 and 3,026 tokens | 2 | 78–81 | 77–82 | 1.31–1.40 |
 
 The CPU load with `Engine.follow()` is 0.5–0.6 cores for explanations and code and 0.5–1.5 cores for corrections.
+
+### Speculative decoding
+
+Speed of `chat.py` in tok/s for 42 questions with the default sampling settings and up to 400 tokens per answer. One run. The values are all tokens of a kind divided by their total time, with the range of the single answers in parentheses.
+
+| Answer | Questions | Without DFlash2 | With DFlash2 | Tokens per forward pass with DFlash2 |
+|---|---:|---:|---:|---:|
+| Explanations in Japanese | 8 | 80 (78–82) | 99 (81–116) | 2.60 |
+| Explanations in English | 4 | 79 (75–82) | 137 (126–174) | 3.59 |
+| Code | 4 | 81 (78–84) | 191 (170–249) | 5.11 |
+| Summaries, prompts of 492–1,006 tokens | 3 | 85 (80–93) | 124 (122–126) | 3.58 |
+| Corrections, prompts of 416–986 tokens | 3 | 238 (145–465) | 552 (484–729) | 15.59 |
+| Questions in Japanese, reasoning enabled | 4 | 78 (75–81) | 139 (134–143) | 3.60 |
+| GSM8K, reasoning enabled | 8 | 97 (88–113) | 238 (171–394) | 6.19 |
+| MT-Bench, reasoning enabled | 8 | 80 (76–84) | 133 (114–179) | 3.56 |
+| All | 42 | 87 | 149 | 3.96 |
+
+- The CPU load is 0.5 cores without and 1.1 cores with DFlash2.
+- DFlash2 predicts Japanese text less often correctly than English text and code.
+- With DFlash2 loaded, prefill of 512 to 3,500 tokens takes about 4% longer.
+- The attention of both models takes longer in a long context, and the draft model processes the prompt once before its first prediction. With a prompt of 3,500 tokens, DFlash2 raises the decode speed from 76 to 85 tok/s, compared with 81 to 121 tok/s after a short question (greedy decoding).
 
 ### Conversations
 
