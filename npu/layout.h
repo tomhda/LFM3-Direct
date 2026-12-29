@@ -77,11 +77,12 @@ struct Plan {                                // the first piece of a step
   int32_t op, passes;                        // a pass: 1,024 rows, or 64 tokens of the attention
   int32_t blocks;                            // products: of 512 columns
   int32_t keys, first, window;               // attention: pieces of 32 keys; position of the first key minus that of the first token; 0: no window
+  int32_t split;                             // products: 1: the two pairs of a column take different pieces of their stream
 };
 enum { kPlanRows, kPlanGated, kPlanAttention };
-struct ColumnPiece {                         // 32 rows x 256 columns, ordered by columns
-  uint16_t scale[8][4][8];                   // [block of 32 columns][8 rows][row], bfloat16
-  uint8_t value[32][4][8][4];                // [8 columns][8 rows][column][8 rows], 4 bits with sign
+struct ColumnPiece {                         // 32 rows x 256 columns: 16 rows after the other 16, ordered by columns
+  uint16_t scale[2][8][2][8];                // [16 rows][block of 32 columns][8 rows][row], bfloat16
+  uint8_t value[2][32][2][8][4];             // [16 rows][8 columns][8 rows][column][8 rows], 4 bits with sign
 };
 constexpr int kResultBytes = 2304;           // a core returns 32 rows of 32 tokens, padded, or x of 32 columns and 64 tokens
 static_assert(sizeof(ColumnPiece) == kPieceBytes);

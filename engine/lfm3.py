@@ -113,18 +113,30 @@ class Engine:
         d.lfm3_open.argtypes = [c.c_char_p, c.c_char_p, c.c_int, c.c_int]
         d.lfm3_step.argtypes = [c.c_void_p, c.c_void_p, c.c_int, c.c_void_p]
         d.lfm3_prompt.argtypes = [c.c_void_p, c.c_void_p, c.c_int]
+        d.lfm3_last.argtypes = [c.c_void_p, c.c_void_p, c.c_int, c.c_void_p]
         d.lfm3_follow.argtypes = [c.c_void_p, c.c_void_p, c.c_int, c.c_void_p, c.c_void_p, c.c_int, c.c_void_p, c.c_int, c.c_int, c.c_float, c.c_float, c.c_void_p]
         d.lfm3_restore.argtypes = [c.c_void_p, c.c_int, c.c_void_p]
         d.lfm3_reset.argtypes = d.lfm3_close.argtypes = d.lfm3_back.argtypes = [c.c_void_p]
         d.lfm3_times.argtypes = d.lfm3_test.argtypes = d.lfm3_save.argtypes = d.lfm3_second.argtypes = [c.c_void_p, c.c_void_p]
-        self.handle = d.lfm3_open(str(model).encode(), str(ROOT / "build").encode(), context, threads)
-        if not self.handle:
-            raise RuntimeError(d.lfm3_error().decode(errors="replace"))
+        self.arguments = str(model).encode(), str(ROOT / "build").encode(), context, threads
+        self.recovered, self.failure = 0, None  # how often the NPU had to be opened again, and why the last time
+        self._open()
         self.logits = np.empty(VOCAB, np.float32)
         self.states = np.empty(d.lfm3_saved_floats(), np.float32)
         self.context, self.drafts = context, Drafts() if drafts else None
         self.steps = self.accepted = 0  # runs of step(), and how often it had the logits already
         self.reset()
+
+    def _open(self):
+        for _ in range(2):  # the first run after an NPU error can fail too
+            self.handle = self.dll.lfm3_open(*self.arguments)
+            if self.handle or not self._npu_error():
+                break
+        if not self.handle:
+            raise RuntimeError(self.dll.lfm3_error().decode(errors="replace"))
+
+    def _npu_error(self):
+        return "NPU r" in self.dll.lfm3_error().decode(errors="replace")
 
     def close(self):
         if self.handle:
@@ -144,6 +156,28 @@ class Engine:
             self.reset()
             raise RuntimeError(message)
 
+    def _run(self, call, held, again=None):
+        """Call the engine. held: the tokens in the context before the call.
+
+        An NPU run can fail or return wrong numbers, which engine/check.h finds. Then open the NPU again,
+        read `held` again and repeat the call, or do `again` instead."""
+        for attempt in range(3):
+            if attempt:
+                self.recovered += 1
+                self.close()
+                self._open()
+                call = again or call
+                ids = np.asarray(held, np.int32)
+                if len(ids) and self.dll.lfm3_prompt(self.handle, ids.ctypes.data, len(ids)) < 0:
+                    continue
+            result = call()
+            if result >= 0:
+                return result
+            if not self._npu_error():
+                break
+            self.failure = self.dll.lfm3_error().decode(errors="replace")
+        self._check(True)
+
     def read(self, tokens):
         """Make `tokens` the whole context and return the logits of the last one.
 
@@ -156,7 +190,7 @@ class Engine:
             same += 1
         if same < len(self.tokens):
             if 0 < self.saved <= same:
-                self._check(self.dll.lfm3_restore(self.handle, self.saved, self.states.ctypes.data))
+                self._run(lambda: self.dll.lfm3_restore(self.handle, self.saved, self.states.ctypes.data), self.tokens)
                 del self.tokens[self.saved:]
                 self.learned = min(self.learned, self.saved)
                 if self.drafts:
@@ -175,9 +209,17 @@ class Engine:
         self._drop()
         if self.drafts:
             self.drafts.check(int(ids[0]))
-        self._check(self.dll.lfm3_prompt(self.handle, ids.ctypes.data, len(ids) - 1))
-        self.tokens += ids[:-1].tolist()
-        return self.step(ids[-1])
+        # Prompts of more than 64 tokens run in a program that rounds its inputs more. The last tokens matter most for
+        # the logits, so they run in the program for up to 64 tokens.
+        last = ids[-32 if len(ids) > 65 else -1:].copy()
+        ids = ids[:-len(last)]
+        self._run(lambda: self.dll.lfm3_prompt(self.handle, ids.ctypes.data, len(ids)), self.tokens)
+        self.tokens += ids.tolist()
+        if len(last) == 1:
+            return self.step(last[0])
+        self._run(lambda: self.dll.lfm3_last(self.handle, last.ctypes.data, len(last), self.logits.ctypes.data), self.tokens)
+        self.tokens += last.tolist()
+        return self.logits
 
     def step(self, token, want_logits=True):
         """Append a token and return its logits. They stay valid until the next step.
@@ -192,7 +234,7 @@ class Engine:
             self.tokens.append(token)
             self.accepted += 1
             if want_logits:
-                self._check(self.dll.lfm3_second(self.handle, self.logits.ctypes.data))
+                self._run(lambda: self.dll.lfm3_second(self.handle, self.logits.ctypes.data), self.tokens[:-1], lambda: self._raw_step([token], True))
             return self.logits if want_logits else None
         self._drop()
         self.steps += 1
@@ -202,7 +244,7 @@ class Engine:
             self.drafts.learn(self.tokens, self.learned)
             self.learned = len(self.tokens)
             draft = self.drafts.guess(self.tokens)
-        self._step([token] if draft is None else [token, draft], want_logits)
+        self._run(lambda: self._raw_step([token] if draft is None else [token, draft], want_logits), self.tokens[:-1])
         self.draft = draft
         return self.logits if want_logits else None
 
@@ -218,16 +260,15 @@ class Engine:
         self._drop()
         if self.drafts:
             self.drafts.check(int(token))
-        right = self.dll.lfm3_follow(self.handle, ids.ctypes.data, len(ids), out.ctypes.data, seen.ctypes.data, len(seen), banned.ctypes.data, len(banned),
-                                     top_k, temperature, penalty, numbers.ctypes.data)
-        self._check(right < 0)
+        right = self._run(lambda: self.dll.lfm3_follow(self.handle, ids.ctypes.data, len(ids), out.ctypes.data, seen.ctypes.data, len(seen), banned.ctypes.data,
+                                                       len(banned), top_k, temperature, penalty, numbers.ctypes.data), self.tokens)
         self.steps += 1
         self.tokens += ids[:right + 1].tolist()
         return out[:right + 1].tolist()
 
-    def _step(self, tokens, want_logits=True):
+    def _raw_step(self, tokens, want_logits):
         ids = np.asarray(tokens, np.int32)
-        self._check(self.dll.lfm3_step(self.handle, ids.ctypes.data, len(ids), self.logits.ctypes.data if want_logits else None))
+        return self.dll.lfm3_step(self.handle, ids.ctypes.data, len(ids), self.logits.ctypes.data if want_logits else None)
 
     def _drop(self):
         """Forget the guess in the context."""

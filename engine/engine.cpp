@@ -449,11 +449,16 @@ class Npu {
 };
 
 // ---------------------------------------------------------------- model
+#include "check.h"
+
 struct Layer {
   bool attention = false, sliding = false;
   std::vector<float> norm, post_norm, ffn_norm, post_ffn_norm, q_norm, k_norm, conv;
   std::vector<float> keys, values;  // [kv head][position][128]
   Rows in, out, gate, up, down;     // used while packing
+  RowSums in_sums, out_sums, down_sums;
+  std::vector<uint8_t> samples;     // [Prefill::kSamples][gate, up]: some Q4_0 rows, see Prefill::check()
+  std::vector<double> sample_size;  // the size of a row, so that size * |x| is the usual size of row * x
 };
 struct Part {  // a stage as the host sees it
   Stage stage{};
@@ -508,7 +513,7 @@ class Model {
     for (int i = 0; i < kRuns; i++) build(i), build_prompt(i, prompt_runs_[i], false);
     build_prompt(kRuns - 1, follow_last_, true);
     build_head();
-    prefill_ = std::make_unique<Prefill>(device_, kernels, layers_, span_);
+    prefill_ = std::make_unique<Prefill>(device_, kernels, layers_, span_, checks);
     // Pairs 32..63 are not rotated in full attention layers (partial rotary factor 0.5).
     for (int i = 0; i < 64; i++) {
       inv_freq_[0][i] = i < 32 ? std::pow(1e6, -i / 64.0) : 0.0;
@@ -585,6 +590,14 @@ class Model {
     }
   }
 
+  // Check the products behind a norm: y = W x, x = normal(h).
+  void check(int kind, const RowSums& sums, const float* h, const float* norm, const float* y) {
+    alignas(64) float x[kDim];
+    rms_norm(h, norm, kDim, x);
+    checks.note(kind, sums.error(RowSums::kAll, x, [&](size_t i) { return _mm256_loadu_ps(y + i * 8); }));
+  }
+  void check_logits(const float* h, const float* logits) { check(Checks::kHead, head_sums_, h, norm_.data(), logits); }
+
   // Append one token or two. `logits`: 128,000 values for the first one, or null.
   void step(const int* tokens, int count, float* logits) {
     require(count >= 1 && count <= kSets, "one or two tokens");
@@ -614,8 +627,10 @@ class Model {
         receive(run, position_ + s, blocks, h[s]);
         if (run.shape != kLast) {
           copy_rows(blocks + last.first_round * kCores, 7, y + s * kInputs);
+          check(Checks::kSingle, layers_[last.layer].in_sums, h[s], layers_[last.layer].norm.data(), y + s * kInputs);
         } else if (logits && s == 0) {
           copy_rows(blocks + last.first_round * kCores, kVocab / 512, logits);
+          check_logits(h[s], logits);
           refine(h[s], logits);
         } else if (logits) {
           second = blocks + last.first_round * kCores;
@@ -639,6 +654,7 @@ class Model {
   void second(float* logits) {
     require(second_, "the last step had no second token");
     copy_rows(second_, kVocab / 512, logits);
+    check_logits(second_h_, logits);
     refine(second_h_, logits);
   }
   // Forget the second token of the last step. The next one takes its place in the keys, values and convolution states.
@@ -667,7 +683,8 @@ class Model {
   };
   // Append tokens[0] and the guesses behind it that are right. out[i]: the token drawn behind token i, as if the ones before it had been
   // drawn one by one. Returns how many guesses were right.
-  int follow(const int* tokens, int count, int* out, const Sampling& how) {
+  // logits: append all tokens instead, and return the logits of the last one there.
+  int follow(const int* tokens, int count, int* out, const Sampling& how, float* logits = nullptr) {
     require(count >= 1 && count <= kTokens, "expected 1 to 32 tokens");
     require(position_ + count <= context_, "context is full");
     require(how.temperature >= 0 && how.penalty >= 1 && how.top_k >= 1 && how.top_k + how.banned_count <= 1024, "unexpected sampling parameters");
@@ -681,6 +698,7 @@ class Model {
     constexpr size_t kState = 4 * 2 * kGroupFloats;          // the new states of a convolution for one pair
     states_.resize(13 * kPairs * kState);
     size_t kept = 0;
+    alignas(64) float last[kDim];                            // the last token behind the last layer
     for (int i = 0; i < kRuns; i++) {
       Run& single = runs_[i];
       PromptRun& run = i == kRuns - 1 ? follow_last_ : prompt_runs_[i];
@@ -695,29 +713,43 @@ class Model {
       for (size_t c = 0; c < convolution; c++, kept++, at += 4)
         for (int pair = 0; pair < kPairs; pair++) std::memcpy(&states_[(kept * kPairs + pair) * kState], result(lane.groups, run.shape, pair, at, 0), kState * 4);
       if (i < kRuns - 1) attention(layers_[single.parts.back().layer], run.shape, at, lane);
-      else last_norm(run.shape, at, lane);
+      else last_norm(run.shape, at, lane), gather(lane.groups, run.shape, at, count - 1, last);
     }
     for (auto& run : head_runs_) give_inputs(run, lane.h.data(), lane.x.data());
     tops_.resize(size_t(kTokens) * kEights);
     const float* groups[kHeadRuns];
     for (int i = 0; i < kHeadRuns; i++) {                    // while a run computes, the host looks at the results of the one before
       prompt_npu_.start(kFollowHead, head_runs_[i].run, kSets, i);
-      if (i > 0) highest(groups[i - 1], i - 1, count);
+      if (i > 0 && !logits) highest(groups[i - 1], i - 1, count);
       const double start = now();
       groups[i] = prompt_npu_.wait<float>(kFollowHead, kSets, i);
       times[1] += now() - start;
     }
-    highest(groups[kHeadRuns - 1], kHeadRuns - 1, count);
-    since_.assign(kVocab, kTokens);
-    for (int i = count - 1; i > 0; i--) since_[tokens[i]] = static_cast<uint8_t>(i);
-    for (int i = 0; i < how.seen_count; i++) since_[how.seen[i]] = 0;
-    since_[tokens[0]] = 0;
-    for (int i = 0; i < how.banned_count; i++) since_[how.banned[i]] = kBanned;
-#pragma omp parallel for schedule(dynamic)
-    for (int t = 0; t < count; t++) out[t] = draw(groups, t, &lane.y[size_t(t) * kDim], how);
-    require(std::all_of(out, out + count, [](int token) { return token >= 0; }), "the NPU returned invalid logits");
+    if (!logits) highest(groups[kHeadRuns - 1], kHeadRuns - 1, count);
+    const int checked = logits ? count - 1 : 0;
+    checks.note(Checks::kFollow, guess_sums_.error(RowSums::kAll, &lane.y[size_t(checked) * kDim], [&](size_t i) {
+      const int row = static_cast<int>(i) * 8, run = row / (kHeadGroups * 512);
+      return _mm256_loadu_ps(eight(groups[run], row - run * kHeadGroups * 512, checked));
+    }));
     int right = 0;
-    while (right + 1 < count && out[right] == tokens[right + 1]) right++;
+    if (logits) {
+      for (int row = 0; row < kVocab; row += 8) {
+        const int run = row / (kHeadGroups * 512);
+        std::memcpy(logits + row, eight(groups[run], row - run * kHeadGroups * 512, count - 1), 32);
+      }
+      refine(last, logits);
+      right = count - 1;
+    } else {
+      since_.assign(kVocab, kTokens);
+      for (int i = count - 1; i > 0; i--) since_[tokens[i]] = static_cast<uint8_t>(i);
+      for (int i = 0; i < how.seen_count; i++) since_[how.seen[i]] = 0;
+      since_[tokens[0]] = 0;
+      for (int i = 0; i < how.banned_count; i++) since_[how.banned[i]] = kBanned;
+#pragma omp parallel for schedule(dynamic)
+      for (int t = 0; t < count; t++) out[t] = draw(groups, t, &lane.y[size_t(t) * kDim], how);
+      require(std::all_of(out, out + count, [](int token) { return token >= 0; }), "the NPU returned invalid logits");
+      while (right + 1 < count && out[right] == tokens[right + 1]) right++;
+    }
     kept = 0;
     for (auto& run : runs_)
       for (auto& part : run.parts)
@@ -731,6 +763,7 @@ class Model {
   }
 
   double times[3] = {}, test_error[kTests] = {};
+  Checks checks;
   // Each core keeps the states of the last 7 tokens for its 128 rows of each of the 13 convolution layers.
   static constexpr int kRingFloats = kConv * 128, kSavedFloats = 13 * kCores * kRingFloats;
 
@@ -774,6 +807,19 @@ class Model {
     rows("ffn_gate.weight", kDim, kFfn, layer.gate);
     rows("ffn_up.weight", kDim, kFfn, layer.up);
     rows("ffn_down.weight", kFfn, kDim, layer.down);
+    layer.in_sums.read(layer.in), layer.out_sums.read(layer.out), layer.down_sums.read(layer.down);
+    for (int i = 0; i < Prefill::kSamples; i++)
+      for (const Rows* list : {&layer.gate, &layer.up}) {
+        const uint8_t* row = (*list)[Prefill::sample(i)];
+        layer.samples.insert(layer.samples.end(), row, row + kDim / 32 * 18);
+        double square = 0;
+        for (int b = 0; b < kDim / 32; b++) {
+          float v[32];
+          RowSums::unpack4(row + b * 18, v);
+          for (float a : v) square += a * a;
+        }
+        layer.sample_size.push_back(std::sqrt(square / kDim));
+      }
   }
 
   void add_attention_in(Run& run, int l) {
@@ -859,13 +905,15 @@ class Model {
     require(chunks == shape.chunks && rounds == shape.results, std::string("the stages do not match build.py: ") + shape.name);
     run.weights = npu_.buffer(kCores * stream_bytes(run.shape));
     run.data = run.weights.map<uint8_t*>();
+    if (run.shape == kLast) head_sums_.start(kVocab, kDim);
 #pragma omp parallel for schedule(static)
     for (int core = 0; core < kCores; core++) fill(run, core);
+    if (run.shape == kLast) head_sums_.finish();
     run.weights.sync(XCL_BO_SYNC_BO_TO_DEVICE);
     run.run = npu_.prepare(run.shape, run.weights);
     if (run.shape == kLast) run.short_run = npu_.prepare(kLastNoHead, run.weights);
   }
-  void fill(Run& run, int core) const {
+  void fill(Run& run, int core) {
     int at = kInitChunks;
     std::memset(run.chunk(core, 0), 0, kInitChunks * kChunkBytes);
     for (size_t i = 0; i < run.parts.size(); i++) {
@@ -873,7 +921,17 @@ class Model {
       const Stage& s = p.stage;
       for (int r = 0; r < s.rounds && s.sends == 2; r++) {  // the output layer
         std::vector<float> rows(size_t(64) * kDim);
-        for (int i = 0; i < 64; i++) row6(table_ + (size_t((r * 2 + i / kRows) * kCores + core) * kRows + i % kRows) * kRow6, &rows[size_t(i) * kDim]);
+        for (int i = 0; i < 64; i++) {
+          const size_t at = size_t((r * 2 + i / kRows) * kCores + core) * kRows + i % kRows;
+          row6(table_ + at * kRow6, &rows[size_t(i) * kDim]);
+          for (int b = 0; b < kDim; b += 64) {               // what remains of the row with 2 bits
+            uint8_t level[64];
+            float v[64];
+            const float scale = coarse(&rows[size_t(i) * kDim + b], level);
+            for (int j = 0; j < 64; j++) v[j] = (level[j] - 1.5f) * scale;
+            head_sums_.add(at, b, v, 64);
+          }
+        }
         for (int c = 0; c < s.round_chunks; c++) pack2(&rows[size_t(c) * 512], run.chunk(core, at++));
       }
       for (int r = 0; r < s.rounds && s.sends == 1; r++)
@@ -949,6 +1007,7 @@ class Model {
     }
     Rows rows;
     for (int r = 0; r < kVocab; r++) rows.push_back(&small[r * kRow4]);
+    guess_sums_.read(rows);
     for (int i = 0; i < kHeadRuns; i++) {
       PromptRun& run = head_runs_[i];
       run.shape = kFollowHead;
@@ -1204,7 +1263,8 @@ class Model {
     };
     copy_states(false);
     prefill_->run(tokens, count, position_, chunk_states_, [&](int token, float* row) { row6(table_ + size_t(token) * kRow6, row); },
-                  [&](int position) { return rotation(position); }, [&](Layer& l, const float* y, int position, const Angles& a) { remember(l, y, position, a); });
+                  [&](int position) { return rotation(position); }, [&](Layer& l, const float* y, int position, const Angles& a) { remember(l, y, position, a); },
+                  [&](const Layer& l, const float* y, int position, int kv, const Angles& a, float* out) { attend(l, y, position, 1, kv, &a, out); });
     position_ += count;
     copy_states(true);
     times[1] += prefill_->waited;
@@ -1215,13 +1275,16 @@ class Model {
   static constexpr int kEights = kVocab / 8;                 // 8 rows that follow each other
   static constexpr uint8_t kBanned = 255;
   // The residual behind the last layer, normalized: y as float32 for draw(), x for the output layer
+  static void gather(const float* groups, int shape, int at, int t, float* row) {  // 2,048 values of a token
+    for (int r = 0; r < 4; r++)
+      for (int pair = 0; pair < kPairs; pair++)
+        for (int e = 0; e < 4; e++) std::memcpy(row + (r * kPairs + pair) * kRows + e * 8, result(groups, shape, pair, at + r, t) + unit(t, e), 32);
+  }
   void last_norm(int shape, int at, Lane& lane) {
 #pragma omp parallel for schedule(static)
     for (int t = 0; t < kTokens; t++) {
       alignas(64) float row[kDim];
-      for (int r = 0; r < 4; r++)
-        for (int pair = 0; pair < kPairs; pair++)
-          for (int e = 0; e < 4; e++) std::memcpy(row + (r * kPairs + pair) * kRows + e * 8, result(lane.groups, shape, pair, at + r, t) + unit(t, e), 32);
+      gather(lane.groups, shape, at, t, row);
       float* normal = &lane.y[size_t(t) * kDim];
       rms_norm(row, norm_.data(), kDim, normal);
       spread(normal, t, lane.x.data());
@@ -1313,6 +1376,10 @@ class Model {
 #pragma omp for schedule(static)
       for (int t = 0; t < count; t++) spread(&lane.out[size_t(t) * kDim], t, lane.x.data());
     }
+    const int t = static_cast<int>(checks.next() % count);
+    float h[kDim];
+    gather(lane.groups, shape, at + 7, t, h);
+    check(Checks::kPrompt, l.in_sums, h, l.norm.data(), &lane.y[size_t(t) * 7 * 512]);
     times[2] += now() - start;
   }
   // The last 6 convolution states before the batch, from the ring of the single token.
@@ -1676,6 +1743,7 @@ class Model {
   std::vector<float> states_, tops_;     // see follow()
   std::vector<uint8_t> since_;           // the first token of a follow() for which a token counts as seen. kBanned: never comes
   std::vector<float> chunk_states_[kLayers];
+  RowSums head_sums_, guess_sums_;
   std::unique_ptr<Prefill> prefill_;
 };
 
@@ -1708,6 +1776,9 @@ API int lfm3_back(void* m) {
 }
 API int lfm3_prompt(void* m, const int* tokens, int count) {
   return guard([&] { static_cast<Model*>(m)->prompt(tokens, count); return 0; }, -1);
+}
+API int lfm3_last(void* m, const int* tokens, int count, float* logits) {
+  return guard([&] { return static_cast<Model*>(m)->follow(tokens, count, nullptr, {nullptr, nullptr, 0, 0, 1, 0, 1, nullptr}, logits); }, -1);
 }
 API int lfm3_follow(void* m, const int* tokens, int count, int* out, const int* seen, int seen_count, const int* banned, int banned_count, int top_k,
                     float temperature, float penalty, const double* numbers) {

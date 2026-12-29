@@ -24,11 +24,12 @@ In decode and in prefill with up to 64 tokens, one NPU run covers everything fro
 | [`npu/lfm3.cc`](../npu/lfm3.cc) | AIE2P kernels for decode |
 | [`npu/prompt.cc`](../npu/prompt.cc) | AIE2P kernels for prefill with up to 64 tokens |
 | [`npu/prefill.cc`](../npu/prefill.cc) | AIE2P kernels for prefill with more than 64 tokens |
-| [`npu/product.py`](../npu/product.py), [`npu/prefill_product.py`](../npu/prefill_product.py) | Generate the assembly of the prefill matrix products from modulo schedules |
+| [`npu/product.py`](../npu/product.py), [`npu/prefill_product.py`](../npu/prefill_product.py), [`npu/prefill_chain.py`](../npu/prefill_chain.py) | Generate the assembly of the prefill matrix products from modulo schedules |
 | [`npu/simd.h`](../npu/simd.h), [`npu/pair.h`](../npu/pair.h), [`npu/layout.h`](../npu/layout.h) | Operations and data layouts shared by the kernels and the host |
 | [`npu/graph.py`](../npu/graph.py), [`npu/prompt_graph.py`](../npu/prompt_graph.py), [`npu/prefill_graph.py`](../npu/prefill_graph.py) | Core placement, data movement and instruction streams (mlir-aie) |
 | [`engine/engine.cpp`](../engine/engine.cpp) | GGUF loader, weight layout, XRT runs, attention |
 | [`engine/prefill.h`](../engine/prefill.h) | Host side of the prefill with more than 64 tokens |
+| [`engine/check.h`](../engine/check.h) | Checks of the NPU results |
 | [`engine/lfm3.py`](../engine/lfm3.py) | Python binding |
 
 ## Decode
@@ -67,7 +68,9 @@ The output layer takes 74 MB of transfers per forward pass, a quarter of what on
 
 ## Prefill
 
-The number of new tokens selects one of two programs, each with its own xclbin and 32 cores. The last token of a prompt runs through the decode path, which returns the logits.
+The number of tokens before the end of the prompt selects one of two programs, each with its own xclbin and 32 cores.
+
+The tokens at the end run in a forward pass that returns the logits. With up to 65 new tokens, this is the decode path with the last token. With 66 or more, it is the forward pass of `Engine.follow()` with the last 32 tokens: prefill with more than 64 tokens rounds the inputs of matrix products more, and errors at the end of the prompt affect the logits most.
 
 ### More than 64 tokens
 
@@ -78,9 +81,11 @@ The program processes chunks of 128 tokens. A layer takes three runs:
 3. The feed-forward block
 
 - Two vertically adjacent cores form a pair, share a weight stream and compute 64 tokens each. Each core expands the 4-bit weights of 32 rows to bfp16 values that include the scales. The other core reads them through shared memory.
+- The two pairs of a column receive the same weight stream. In a run with two chunks, each pair computes one of them with the same weights. In a run with one chunk, each pair uses its half of the stream.
+- The matrix products of 256 columns, 16 in total, form a single modulo-scheduled instruction sequence without idle cycles between them. Memory tiles keep the inputs and send them again for every group of rows.
 - Each pair computes the attention of one query head. It reads the keys and values from host memory in blocks of 32 positions. The host writes the number of blocks into the instruction stream before each run. Layers with a sliding window start at the first block of the window.
 - Between two runs, the CPU computes RMSNorm, the residual additions, the short convolutions, RoPE and the sigmoid of the attention gates, and converts the next inputs to bfp16.
-- Up to 4 runs at different steps are in progress. The CPU prepares the next step of one while the NPU computes another. With more than 512 tokens, a run contains two chunks.
+- Up to 4 runs at different steps are in progress. The CPU prepares the next step of one while the NPU computes another. With more than 256 tokens, a run contains up to two chunks.
 - The weights for this program take 809 MB in addition to those of the other programs.
 
 ### Up to 64 tokens
@@ -100,6 +105,26 @@ Two vertically adjacent cores form a pair, and each weight transfer serves 32 to
 The KV cache needs no copy for this, because entries before the restored position stay valid. A short convolution depends on the previous 6 tokens. `read()` therefore saves the convolution states of the 13 layers (0.7 MB) and writes them back when it returns.
 
 The chat template of LFM3 removes the reasoning from earlier answers. With reasoning enabled, the engine processes the previous answer again without it.
+
+## Error detection
+
+After a failed memory access, the NPU can return wrong results while XRT reports success. The engine therefore verifies the results during inference with Freivalds' algorithm: for a matrix product y = W x, it compares a sum of the elements of y with random signs with the product of x and the same sum of the rows of W, which is computed when the model is loaded. One dot product on the CPU verifies all rows of a group.
+
+| Results | Verified part | Largest error in normal operation | Limit |
+|---|---|---:|---:|
+| Prefill with more than 64 tokens: projections and the output of the feed-forward block | Last 128 tokens: all 16 groups of rows for 4 tokens. Other chunks: one group for one token | 0.060 | 0.15 |
+| Prefill with more than 64 tokens: gated values of the feed-forward block | 240 of 7,680 channels, computed on the CPU | 0.081 | 0.2 |
+| Prefill with more than 64 tokens: attention | The heads of one key and value head for one token, computed on the CPU | 0.098 | 0.25 |
+| Prefill with up to 64 tokens: input projection of the attention layers | All rows for one token | 0.0001 | 0.005 |
+| Decode: input projection of the attention layers | All rows | 0.008 | 0.03 |
+| Output layer | All rows | 0.011 | 0.04 |
+| Output layer of `Engine.follow()` | All rows for one token | 0.006 | 0.02 |
+
+Errors are relative to the typical size of the sum. The largest values come from 8,096 prompts of JMMLU, GSM8K and other questions.
+
+If an error exceeds its limit or a run fails, `Engine` opens the NPU again, processes the tokens in the context again and repeats the call, up to twice. `Engine.recovered` counts these recoveries.
+
+In a test that shifted the weights of one pair of cores, the first forward pass detected all 100 cases. After recovery, the next 24 tokens were identical to those without the error in all 8 cases. A recovery took 2.3 s, or 14 s after a timeout of the NPU. In decode and in prefill with up to 64 tokens, the verified projection is the last matrix product of each NPU run; the other products of the run are not verified. In longer prompts, an error that affects a single pair and only tokens before the last 128 can remain undetected.
 
 ## Numerics
 
@@ -126,6 +151,8 @@ When it loads a model, the engine compares every stage of the first NPU run and 
 | Prefill, 100 tokens at a time | Every 100th position up to 4,000, and 40 generated tokens | 78 / 80 | 0.0069 | 0.25 |
 
 Errors are medians per prompt. Most of the error of all logits comes from the 2-bit approximation of the logits that are not recomputed.
+
+The rows with 442 and 4,000 tokens are for a prompt whose last token alone runs through the decode path.
 
 Prefill with more than 64 tokens is less accurate than with up to 64 tokens, because the inputs of its matrix products have 8-bit mantissas. At the two positions with a different argmax, the reference logits of the two tokens differ by 0.38 and 0.45. One of them, position 4,003, has the largest error of the 50 largest logits: 0.20, and 0.08–0.28 if the context is processed in parts of other sizes. The error at the other positions is at most 0.08.
 
@@ -185,18 +212,18 @@ Prefill in v0.1.0 includes attention on the CPU, which grows with the square of 
 
 ### Prefill by length
 
-Time of `Engine.read()` with this version, including the decode pass for the last token. Medians of 7 runs with the ranges in parentheses, NPU power mode Default.
+Time of `Engine.read()` with this version until the logits of the last token are available. Medians of 7 runs with the ranges in parentheses.
 
 | Prompt tokens | Time (s) |
 |---:|---:|
-| 32 | 0.033 (0.032–0.034) |
-| 64 | 0.044 (0.043–0.046) |
-| 128 | 0.050 (0.050–0.052) |
-| 256 | 0.062 (0.061–0.064) |
-| 512 | 0.100 (0.099–0.102) |
-| 1,024 | 0.181 (0.174–0.184) |
-| 2,048 | 0.352 (0.347–0.357) |
-| 3,500 | 0.610 (0.605–0.615) |
+| 32 | 0.032 (0.031–0.033) |
+| 64 | 0.044 (0.042–0.044) |
+| 128 | 0.057 (0.055–0.058) |
+| 256 | 0.070 (0.069–0.074) |
+| 512 | 0.100 (0.095–0.103) |
+| 1,024 | 0.153 (0.150–0.158) |
+| 2,048 | 0.286 (0.283–0.290) |
+| 3,500 | 0.493 (0.483–0.510) |
 
 ### Decode by context length
 
@@ -238,17 +265,17 @@ The CPU load with `Engine.follow()` is 0.5–0.6 cores for explanations and code
 
 ### Conversations
 
-Time of `Engine.read()` for a table with 50 rows followed by two questions, two runs, NPU power mode Default.
+Time of `Engine.read()` for a prompt of about 725 tokens followed by two short questions, two runs.
 
 | Reasoning | Turn | Tokens in the context | Tokens processed | Time (s) |
 |---|---:|---:|---:|---:|
-| Disabled | 1 | 726 | 726 | 0.13–0.14 |
+| Disabled | 1 | 726 | 726 | 0.12 |
 | Disabled | 2 | 785 | 25 | 0.04 |
 | Disabled | 3 | 844 | 24 | 0.04 |
-| Enabled | 1 | 725 | 725 | 0.14 |
+| Enabled | 1 | 725 | 725 | 0.12 |
 | Enabled | 2 | 764 | 39 | 0.05 |
 | Enabled | 3 | 802 | 38 | 0.05 |
 
 ### Memory
 
-Loading the model with a context length of 4,096 reduced the free physical memory of the PC by 4.44 GB (10⁹ bytes).
+Loading the model with a context length of 4,096 reduced the free physical memory of the PC by 4.51 GB (10⁹ bytes).

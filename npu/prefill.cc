@@ -4,7 +4,7 @@
 // A step starts with a piece that holds its plan.
 //   Products: x piece 0, then for every 512 columns the x piece of the next 512 columns and 4 weight pieces [256 columns][32 rows].
 //     A pass gives 64 rows per pair. x is bfp16: 8 neighbouring values of a token share an exponent. An x piece holds 32 of the 512 columns:
-//     [core][32 tokens][16 tokens][8 columns][8 tokens], a part being [16 tokens][8 columns][8 tokens]. The parts go around as in prompt.cc.
+//     [core][32 tokens][16 tokens][8 tokens][8 columns]. The memory tiles send it as 16 tokens of 256 columns at a time (prefill_graph.py).
 //     Results: bfloat16 rows, or silu(a) * b as x pieces for the next product, a and b being the first and the last 32 rows.
 //   Attention of one head: for each core, the gates and the queries of its 64 tokens, then pieces of 32 keys and of their values.
 //     The result is the x of the output projection.
@@ -36,11 +36,17 @@ NOINLINE void make_table(int32 *to) {
   for (int i = 0; i < 2; i++) t->exponent[i] = ((const int32 *)&exponent)[i];
   for (int i = 0; i < 64; i++) t->unit[i] = i % 9 == 0 ? 1.0f : 0.0f;
 }
-// The weights of a piece as bfp16 numbers that contain the scales: [32 of 8 columns][4 of 8 rows], 9,216 bytes
+// The weights of a piece as bfp16 numbers that contain the scales: [2 of 16 rows][32 of 8 columns][2 of 8 rows], 9,216 bytes
 extern "C" void expand(const void *scale, const void *value, void *to, const void *table);
-// out += weights * x for 8 tokens, 32 rows and 256 columns. x has 16 tokens: product0 takes the first 8, product1 the last 8.
-extern "C" void product0(const int32 *x, const int32 *weights, float *out);
-extern "C" void product1(const int32 *x, const int32 *weights, float *out);
+// Sums of 16 tokens += weights * x, for 32 rows and 256 columns with the weights of this core and with those of the other one.
+// The function takes and frees x itself: 4 jobs without a gap between them, and one more that does not wait.
+// other_ready, ready: locks with which the two cores start every job at the same time.
+struct Job {
+  const int32 *x;
+  float *own_out, *other_out;
+  int32_t acquire, release;
+};
+extern "C" void products(const Job *jobs, const int32 *own, const int32 *other, int32_t other_ready, int32_t ready);
 asm(".include \"prefill.s\"");
 
 NOINLINE void rows_out(const float *from, bfloat16 *to) {          // two groups
@@ -75,7 +81,8 @@ NOINLINE void gated_out(float *rows, int32 *work, int32 *to) {     // work: 4,09
   gate(rows, rows + kSetsPerCore * kGroupFloats, (const bfloat16 *)work);
   for (int s = 0; s < kSetsPerCore; s++) {
     Out out((bfp16ebs8 *)(to + s * (kPartBytes / 8)));
-    for (int i = 0; i < 8; i++, rows += 64) out.push(to_v64bfp16ebs8(v64accfloat(load64(rows))));
+    for (int i = 0; i < 8; i++) out.push(to_v64bfp16ebs8(v64accfloat(load64(rows + (i % 4 * 2 + i / 4) * 64))));
+    rows += 512;
   }
 }
 
@@ -156,34 +163,41 @@ NOINLINE void heads_out(const float *from, int32 *to, int first) {  // [8 of 8 t
   for (int i = 0; i < 2; i++)
     for (int t = 0; t < 2; t++) {
       Out out((bfp16ebs8 *)(to + (i * 2 + t) * (kPartBytes / 8)));
-      for (int r = 0; r < 4; r++)
-        for (int z = 0; z < 2; z++) out.push(to_v64bfp16ebs8(v64accfloat(load64(from + ((t * 2 + z) * 16 + (first + i) * 4 + r) * 64))));
+      for (int z = 0; z < 2; z++)
+        for (int r = 0; r < 4; r++) out.push(to_v64bfp16ebs8(v64accfloat(load64(from + ((t * 2 + z) * 16 + (first + i) * 4 + r) * 64))));
     }
 }
 
-extern "C" void run(int32 *w0, int32 *w1, int32 *w2, int32 *w3, int32 *w4, int32 *x0, int32 *x1, int32 *x2, int32 *r0, int32 *r1, int32 *r2, int32 *r3,
-                    int32 *y0, int32 *y1, float *sum, int32 *table, int32 *steps, int32 *e0, int32 *e1, int32_t second) {
-  Ring<5> w;
-  Ring<3> x;
-  Ring<4> r;
-  Ring<2> y;
-  int32 *const buffers[5] = {w0, w1, w2, w3, w4};
-  for (int i = 0; i < 5; i++) w.buffer[i] = buffers[i];
-  x.buffer[0] = x0, x.buffer[1] = x1, x.buffer[2] = x2;
-  r.buffer[0] = r0, r.buffer[1] = r1, r.buffer[2] = r2, r.buffer[3] = r3;
-  y.buffer[0] = y0, y.buffer[1] = y1;
-  x.locks(48 + 5, 48 + 4);
-  if (second) w.locks(3, 0), r.locks(48 + 2, 48 + 3), y.locks(48 + 8, 48 + 9);
-  else w.locks(48 + 2, 48 + 1), r.locks(32 + 0, 32 + 1), y.locks(32 + 6, 32 + 7);
+// Small code: the program memory is nearly full, and nothing here takes long.
+extern "C" __attribute__((minsize)) void run(int32 *w0, int32 *w1, int32 *w2, int32 *x0, int32 *x1, int32 *x2, int32 *c, int32 *r0, int32 *r1, int32 *r2,
+                    float *sum, int32 *table, int32 *steps, int32 *e0, int32 *e1, int32_t core) {
+  const int second = core & 1, half = core >> 1;                   // half: which pair of the column
+  Ring<3> w;
+  Ring<3> r;
+  w.buffer[0] = w0, w.buffer[1] = w1, w.buffer[2] = w2;
+  r.buffer[0] = r0, r.buffer[1] = r1, r.buffer[2] = r2;
+  if (second) w.locks(3, 0), r.locks(48 + 2, 48 + 3);
+  else w.locks(48 + 2, 48 + 1), r.locks(32 + 0, 32 + 1);
+  Job jobs[kSetsPerCore + 1];                                      // of 256 columns. c: the last set of the 64 tokens
+  for (int i = 0; i <= kSetsPerCore; i++) {
+    const int s = i % kSetsPerCore, set = second ? s : s == 1 ? 3 : s - (s > 1);  // the cores use c at different times
+    float *const to = sum + set * kGroupFloats, *const down = to + kSetsPerCore * kGroupFloats;
+    const int32_t full = set == 3 ? (second ? 48 + 9 : 32 + 7) : 48 + 5;
+    jobs[i] = {set == 3 ? c : set == 2 ? x2 : set ? x1 : x0, second ? down : to, second ? to : down, full, full - 1};
+  }
+  jobs[kSetsPerCore].acquire = 48 + 15;                            // a lock that is always free
   // Both cores read a buffer of the input stream. The second one frees it, when the first one is done, too.
-  const auto take = [&]() -> const int32 * {
+  const auto take = [&]() __attribute__((noinline, minsize)) -> const int32 * {
     const int32 *p = w.take();
     if (!second) release(48 + 3, 1);
     return p;
   };
-  const auto used = [&] {
+  const auto used = [&]() __attribute__((noinline, minsize)) {
     if (second) acquire_greater_equal(1, 1);
     w.give();
+  };
+  const auto skip = [&](int pieces) __attribute__((noinline, minsize)) {
+    for (int i = 0; i < pieces; i++) take(), used();
   };
   // Each core expands the weights of 32 rows into its own memory. The other core reads them there.
   const int32 *const weights[2] = {e0, e1};
@@ -200,6 +214,7 @@ extern "C" void run(int32 *w0, int32 *w1, int32 *w2, int32 *w3, int32 *w4, int32
     if (p.op == kPlanAttention) {
       acquire_greater_equal(own_free, 1);
       for (int pass = 0; pass < p.passes; pass++) {
+        skip(half * 3);
         copy(take() + second * 256, gates, 1024);
         used();
         for (int i = 0; i < 2; i++) {
@@ -207,6 +222,7 @@ extern "C" void run(int32 *w0, int32 *w1, int32 *w2, int32 *w3, int32 *w4, int32
           if (i == second) copy(queries, own, 4608);
           used();
         }
+        skip(!half * 3);
         clear(sum, 64);
         clear(sums, 4);
         int d = pass * 64 + second * 32 - p.first;
@@ -224,21 +240,10 @@ extern "C" void run(int32 *w0, int32 *w1, int32 *w2, int32 *w3, int32 *w4, int32
       release(own_free, 1);
       continue;
     }
-    int left = p.passes * p.blocks;                                // x pieces that go around; one more arrives
-    const auto send = [&] {
-      const int32 *piece = take();
-      if (left-- > 0)
-        for (int m = 0; m < 2; m++) {
-          copy(piece + (second * 2 + m) * (kPartBytes / 4), y.take(), kPartBytes);
-          y.give();
-        }
-      used();
-    };
-    send();
     for (int pass = 0; pass < p.passes; pass++) {
       clear(sum, 64);
       for (int b = 0; b < 2 * p.blocks; b++) {                     // 256 columns each
-        if (b % 2 == 0) send();
+        if (p.split && half) skip(2);
         const int32 *piece[2];
         piece[0] = take(), piece[1] = take();
         acquire_greater_equal(own_free, 1);
@@ -246,17 +251,10 @@ extern "C" void run(int32 *w0, int32 *w1, int32 *w2, int32 *w3, int32 *w4, int32
         expand(mine->scale, mine->value, own, table);
         release(own_full, 1);
         used(), used();
-        for (int s = 0; s < kSetsPerCore; s++) {
-          const int32 *in = x.take();
-          for (int j = 0; j < 2; j++) {                            // its own weights first
-            const int g = j ^ second;
-            if (s == 0 && j == 1) acquire_greater_equal(theirs_full, 1);
-            float *to = sum + (g * kSetsPerCore + s) * kGroupFloats;
-            product0(in, weights[g], to);
-            product1(in, weights[g], to + kUnitFloats);
-          }
-          x.give();
-        }
+        if (p.split && !half) skip(2);
+        acquire_greater_equal(theirs_full, 1);
+        products(jobs, own, weights[!second], second ? 48 + 10 : 48 + 8, second ? 8 : 32 + 10);
+        release(48 + 15, 1);
         release(theirs_free, 1);
       }
       if (p.op == kPlanGated) {

@@ -5,7 +5,7 @@
 #pragma once
 
 class Prefill {
-  static constexpr int kChunk = 128, kUnits = 4, kTile = 72;       // kUnits: runs at a time, of one chunk or two. kTile: bytes in bfp16
+  static constexpr int kChunk = 128, kUnits = 5, kTile = 72;       // kUnits: runs at a time, of one chunk or two. kTile: bytes in bfp16
   enum { kConvolution, kQueries, kOutput, kAttention, kFeedForward, kSteps };
   struct Step {
     const char* name;                                              // of the instruction stream; the one for two chunks ends with a 2
@@ -24,7 +24,7 @@ class Prefill {
   static constexpr int kKeyPieces = 2;                             // 32 keys, their values
   static constexpr size_t kKeyBytes = kKeyPieces * kPieceBytes;
   // build.py and npu/prefill_graph.py: the lengths of the keys (words) and the distance of the heads (bytes) that this class replaces
-  static constexpr uint32_t kLengthMark[2] = {101 * kKeyBytes / 4, 107 * kKeyBytes / 4}, kHeadMark = 113 * kKeyBytes;
+  static constexpr uint32_t kLengthMark[2] = {101 * kKeyBytes / 4, 107 * kKeyBytes / 4}, kHeadMark = 131 * kKeyBytes;
 
   struct Chunk {
     uint8_t *in[kSteps], *out[kSteps];
@@ -49,8 +49,8 @@ class Prefill {
   double waited = 0;                                               // ms for the NPU, since the start of the last run()
 
   // span: positions in the keys and values of a head
-  Prefill(xrt::device& device, const std::string& dir, Layer* layers, int span)
-      : device_(device), layers_(layers), span_(span), head_bytes_(size_t(span + 31) / 32 * kKeyBytes) {
+  Prefill(xrt::device& device, const std::string& dir, Layer* layers, int span, Checks& checks)
+      : checks_(checks), device_(device), layers_(layers), span_(span), head_bytes_(size_t(span + 31) / 32 * kKeyBytes) {
     const xrt::xclbin bin(read_file(dir + "/prefill.xclbin"));
     context_ = xrt::hw_context(device_, device_.register_xclbin(bin));
     kernel_ = xrt::kernel(context_, bin.get_kernels().at(0).get_name());
@@ -91,9 +91,14 @@ class Prefill {
   // The keys and values from `position` on will change.
   void forget(int position) { packed_ = std::min(packed_, position); }
 
+  static constexpr int kSamples = kFfn / 32;
+  static size_t sample(int i) { return size_t(i) * 32 + i * 7 % 32; }  // a channel of the feed-forward block for each 32 rows
+
   // Append tokens. states: for every convolution layer the last 6 tokens, [256 of 8 numbers][6 tokens][8].
   // embed(token, float[2,048]), angles(position), remember(layer, queries to gates, position, angles): what the model does for one token
-  template <class E, class A, class R> void run(const int* tokens, int count, int position, std::vector<float>* states, E embed, A angles, R remember) {
+  // attend(layer, queries to gates, position, kv head, angles, float[2,048]): the attention of its 4 query heads
+  template <class E, class A, class R, class T>
+  void run(const int* tokens, int count, int position, std::vector<float>* states, E embed, A angles, R remember, T attend) {
     require(!failed_, "an NPU run failed before: open the engine again");
     failed_ = true;                                                // until the end: after an error, runs may still use the buffers
     waited = 0;
@@ -104,7 +109,7 @@ class Prefill {
     }
     if (position) for (int l = 2; l < kLayers; l += 2) weights_[l].keys.sync(XCL_BO_SYNC_BO_TO_DEVICE);
     int start = position / 32 * 32, left = position % 32 + count;
-    const int end = position + count, chunks = (left + kChunk - 1) / kChunk, units = chunks <= kUnits ? chunks : std::max(kUnits, (chunks + 1) / 2);
+    const int end = position + count, chunks = (left + kChunk - 1) / kChunk, units = std::max(std::min(chunks, 2), (chunks + 1) / 2);
     int twos = chunks - units, next = 0, step[kUnits];             // step: of 3 for each layer; -1: nothing left to do
     const auto load = [&](int u) {
       step[u] = -1;
@@ -120,7 +125,8 @@ class Prefill {
       step[u] = 0;
       launch(u, 0, 0);
     };
-    const int used = std::min(units, kUnits);
+    int used = std::min(units, kUnits);
+    while (used > 2 && units > used && units % used == 1) used--;  // a last unit alone would leave the NPU idle while the host works
     for (int u = 0; u < used; u++) load(u);
     for (bool started = false, busy = true; busy;) {
       const bool spread_out = !started;                            // at the start, a unit waits until it is one step behind the one before
@@ -134,13 +140,20 @@ class Prefill {
           continue;
         }
         wait(u, at / 3, at % 3);
-        for (int i = 0; i <= units_[u].two; i++) host(chunks_[u * 2 + i], at / 3, at % 3, states, remember);
-        if (at == (kLayers - 1) * 3) {
-          load(u);
-        } else {
+        for (int i = 0; i <= units_[u].two; i++) {
+          Chunk& c = chunks_[u * 2 + i];
+          host(c, at / 3, at % 3, states, remember);
+        }
+        const bool done = at == (kLayers - 1) * 3;
+        if (!done) {
           step[u] = at + 1;
           launch(u, (at + 1) / 3, (at + 1) % 3);
         }
+        for (int i = 0; i <= units_[u].two; i++) {                 // while the NPU works: the next step does not write what this reads
+          Chunk& c = chunks_[u * 2 + i];
+          check(c, at / 3, at % 3, c.position + c.count == end, attend);
+        }
+        if (done) load(u);
       }
     }
     packed_ = end;
@@ -173,9 +186,14 @@ class Prefill {
       for (int c = 0; c <= two; c++)
         if (words[i] == kLengthMark[c]) lengths_[two][c].push_back(i);
     }
-    bool ok = heads == (kKv - 1) * kPairs / kKv * 2 * (two + 1);    // a descriptor and its address
-    for (int c = 0; c <= two; c++) ok = ok && lengths_[two][c].size() == kPairs;
+    bool ok = heads == (kKv - 1) * kPairs / 2 / kKv * 2 * (two + 1);    // a descriptor and its address
+    for (int c = 0; c <= two; c++) ok = ok && lengths_[two][c].size() == kPairs / 2;
     require(ok, std::string("the instruction stream does not match prefill.h: ") + steps[kAttention].name);
+  }
+  // The plans of pairs 0 to 7 are for one chunk, those of pairs 8 to 15 for two chunks: a pair then computes the rows of two pairs for its chunk.
+  static Plan plan(int op, int passes, int blocks, int pair) {
+    const bool two = pair >= kPairs / 2;
+    return {op, op != kPlanAttention && two ? passes * 2 : passes, blocks, 0, 0, 0, !two};
   }
   void prepare_unit(int u) {
     Unit& unit = units_[u];
@@ -190,8 +208,8 @@ class Prefill {
         chunk.in[i] = unit.in[i].map<uint8_t*>() + c * bytes;
         chunk.out[i] = unit.out[i].map<uint8_t*>() + c * s.bytes;
         for (int pair = 0; pair < kPairs; pair++) {
-          *reinterpret_cast<Plan*>(chunk.in[i] + size_t(pair) * s.pieces * kPieceBytes) = {s.op, s.passes, 4};
-          if (s.second) *reinterpret_cast<Plan*>(chunk.out[i] + size_t(pair) * s.plan_stride() * kPieceBytes) = {kPlanRows, 2, s.second};
+          *reinterpret_cast<Plan*>(chunk.in[i] + size_t(pair) * s.pieces * kPieceBytes) = plan(s.op, s.passes, 4, pair);
+          if (s.second) *reinterpret_cast<Plan*>(chunk.out[i] + size_t(pair) * s.plan_stride() * kPieceBytes) = plan(kPlanRows, 2, s.second, pair);
         }
       }
       unit.in[i].sync(XCL_BO_SYNC_BO_TO_DEVICE);
@@ -240,10 +258,10 @@ class Prefill {
     for (int r = 0; r < kRows && first + r < rows.size(); r++)
       for (int b = 0; b < 8; b++) {
         const uint8_t* src = rows[first + r] + size_t(columns[b]) * 18;
-        piece.scale[b][r / 8][r % 8] = brain(half(src));
+        piece.scale[r / 16][b][r / 8 % 2][r % 8] = brain(half(src));
         for (int i = 0; i < 32; i++) {
           const int q = (i < 16 ? src[2 + i] & 15 : src[2 + i - 16] >> 4) ^ 8;
-          piece.value[b * 4 + i / 8][r / 8][i % 8][r % 8 / 2] |= static_cast<uint8_t>(q << (r % 2 * 4));
+          piece.value[r / 16][b * 4 + i / 8][r / 8 % 2][i % 8][r % 8 / 2] |= static_cast<uint8_t>(q << (r % 2 * 4));
         }
       }
     std::memcpy(out, &piece, kPieceBytes);
@@ -280,10 +298,10 @@ class Prefill {
     const int pass = r8 >> 7, pair = r8 >> 3 & 15, g = r8 >> 2 & 1, core = sixteen >> 2, s = sixteen & 3;
     return rows + (size_t(pair) * passes * 8 + pass * 8 + (g * 2 + (s >> 1)) * 2 + core) * kResultBytes + (s & 1) * 1024 + (r8 & 3) * 256;
   }
-  // The same place in the x of a product: two tiles of bfp16.
-  static uint8_t* x_at(uint8_t* in, int sixteen, int c8) {
+  // The same place in the x of a product: a tile of bfp16, the one of the next 8 tokens is 4 tiles behind it.
+  static uint8_t* x_at(uint8_t* in, int sixteen, int c8, int pieces = 5) {
     const int block = c8 >> 6, pair = c8 >> 2 & 15, core = sixteen >> 2, s = sixteen & 3;
-    return in + size_t(pair * 5 + 1 + block) * kPieceBytes + (core * 2 + (s >> 1)) * (4 * 4 * kTile) + ((s & 1) * 8 + (c8 & 3) * 2) * kTile;
+    return in + size_t(pair * pieces + 1 + block) * kPieceBytes + (core * 2 + (s >> 1)) * (4 * 4 * kTile) + ((s & 1) * 8 + (c8 & 3)) * kTile;
   }
 
   // ---------------------------------------------------------------- the host between two steps
@@ -323,8 +341,8 @@ class Prefill {
       const __m512 w = twice(norm + r * 8);
       uint8_t* to = x_at(x, sixteen, r);
       for (int z = 0; z < 2; z++)
-        for (int q = 0; q < 4; q++) put(to + z * kTile + q * 18, _mm512_mul_ps(_mm512_mul_ps(_mm512_load_ps(h + (z * 256 + r) * 64 + q * 16), sum[z][q]), w));
-      if (r % 4 == 3) flush(to - 3 * 2 * kTile, 8 * kTile);
+        for (int q = 0; q < 4; q++) put(to + z * 4 * kTile + q * 18, _mm512_mul_ps(_mm512_mul_ps(_mm512_load_ps(h + (z * 256 + r) * 64 + q * 16), sum[z][q]), w));
+      if (r % 4 == 3) flush(to - 3 * kTile, 8 * kTile);
     }
   }
   // h += normal(rows), x = normal(h)
@@ -385,9 +403,9 @@ class Prefill {
           const float* from = at + (i * 8 + q) * 16 - 48;
           __m512 y = _mm512_mul_ps(_mm512_loadu_ps(from), w[0]);
           for (int j = 1; j < kConv; j++) y = _mm512_fmadd_ps(_mm512_loadu_ps(from + j * 8), w[j], y);
-          put(to + q * 18, _mm512_mul_ps(y, wide(c + q * 32)));
+          put(to + (q / 4 * 4 * 4 + q % 4) * 18, _mm512_mul_ps(y, wide(c + q * 32)));
         }
-        if (r % 4 == 3) flush(to - 3 * 2 * kTile, 8 * kTile);
+        if (r % 4 == 3) flush(to - 3 * kTile, 8 * kTile);
       }
     }
   }
@@ -469,6 +487,92 @@ class Prefill {
     unit.running = nullptr;
     waited += now() - start;
   }
+  // Compare a few results of a step with the CPU: see check.h. The buffers still hold its inputs. Every call takes another token and
+  // other rows. last: this is the end of the prompt. Only there, all rows and the attention itself are compared.
+  template <class T> void check(Chunk& c, int l, int step, bool last, T attend) {
+    const Layer& layer = layers_[l];
+    const int k = kind(layer, step), turn = checks_.next() & 0xffff, columns = k == kFeedForward ? kFfn : kDim;
+    int t = 0;                                                     // the token
+    const auto x_of = [&](uint8_t* from, int columns, int pieces, bool fresh, float* x) {
+      const size_t in_tile = t % 8 * 9, tile = t / 8 % 2 * 4 * kTile;
+      if (fresh) {                                                 // the NPU has written it
+        for (int i = 0; i < columns / 8; i++) _mm_clflushopt(x_at(from, t / 16, i, pieces) + tile + in_tile), _mm_clflushopt(x_at(from, t / 16, i, pieces) + tile + in_tile + 8);
+        _mm_mfence();
+      }
+      for (int i = 0; i < columns / 8; i++) {
+        const uint8_t* p = x_at(from, t / 16, i, pieces) + tile + in_tile;
+        const __m256 v = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p + 1))));
+        _mm256_storeu_ps(x + i * 8, _mm256_scalef_ps(v, _mm256_set1_ps(p[0] - 133.f)));
+      }
+    };
+    const auto rows_of = [&](int k) {
+      return [&, k](size_t i) {
+        const uint8_t* p = rows_at(c.out[k] + steps[k].rows_at, k == kFeedForward ? 2 : steps[k].passes, t / 16, static_cast<int>(i)) + t / 8 % 2 * 128 + t % 8 * 16;
+        return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_load_si128(reinterpret_cast<const __m128i*>(p))), 16));
+      };
+    };
+    alignas(64) float x[kFfn];
+    const RowSums& sums = step == 0 ? layer.in_sums : step == 1 ? layer.out_sums : layer.down_sums;
+    const int kind = step == 0 ? Checks::kInput : step == 1 ? Checks::kOutput : Checks::kDown;
+    RowSums::Errors errors;                                        // of 4 tokens: one sum of wrong numbers can be right by chance
+    for (int i = last ? 3 : 0; i >= 0; i--) {                      // x and t are then those of i = 0
+      t = i == 0 && last && k == kAttention ? c.count - 1 : c.skip + (turn / 16 + i * 37) % (c.count - c.skip);
+      if (k == kAttention) {
+        alignas(64) float mixed[kDim];
+        x_of(c.out[k], kDim, steps[k].plan_stride(), true, mixed);
+        for (int h = 0; h < kHeads; h++)
+          for (int j = 0; j < 4; j++) std::memcpy(x + h * kHead + j * 32, mixed + (j * kHeads + h) * 32, 128);
+      } else {
+        x_of(k == kFeedForward ? c.out[k] : c.in[k], columns, k == kFeedForward ? steps[k].plan_stride() : 5, k == kFeedForward, x);
+      }
+      sums.add_errors(errors, last ? -1 : turn % RowSums::kGroups, x, rows_of(k));
+    }
+    checks_.note(kind, errors.worst());
+    if (k == kFeedForward) {                                       // SiLU(gate) * up for a few channels
+      alignas(64) float in[kDim];
+      x_of(c.in[k], kDim, 5, false, in);
+      double square = 0, worst = 0;
+      for (int i = 0; i < kDim; i += 16) square += _mm512_reduce_add_ps(_mm512_mul_ps(_mm512_load_ps(in + i), _mm512_load_ps(in + i)));
+      const double usual = std::sqrt(square);
+      for (int p = last ? 0 : turn % 16; p < 16; p += last ? 1 : 16) {   // every pair, or one
+        double wrong[15], size[15];
+        for (int b = 0; b < 15; b++) {
+          const int i = b * 16 + p, at = static_cast<int>(sample(i));
+          const float gate = product(&layer.samples[size_t(i) * 2 * kDim / 32 * 18], in), up = product(&layer.samples[size_t(i * 2 + 1) * kDim / 32 * 18], in);
+          const double want = double(up) * gate / (1 + std::exp(-gate)), have = x[at];
+          const double most = 0.05 * (std::abs(gate) + usual * layer.sample_size[i * 2]) * (std::abs(up) + usual * layer.sample_size[i * 2 + 1]);
+          float largest = 0;                                       // eight values have one exponent: the smallest step is 1/64 of the largest or less
+          for (int j = 0; j < 8; j++) largest = std::max(largest, std::abs(x[at / 8 * 8 + j]));
+          const double d = std::max(std::abs(have - want) - largest / 64, 0.0);
+          wrong[b] = d * d, size[b] = want * want + have * have + most * most;
+        }
+        for (int from : {0, 7}) {                                  // half of a pair: enough numbers to tell errors from rounding
+          const double e = std::sqrt(std::accumulate(wrong + from, wrong + from + 8, 0.0) / (std::accumulate(size + from, size + from + 8, 0.0) + 1e-9));
+          worst = std::max(worst, std::isfinite(e) ? e : INFINITY);
+        }
+      }
+      checks_.note(Checks::kGated, worst);
+    }
+    if (k == kAttention && last) {
+      alignas(64) float y[7 * 512], want[kDim];
+      const auto rows = rows_of(kQueries);
+      for (int i = 0; i < 386; i++) _mm256_storeu_ps(y + i * 8, rows(i));
+      const int kv = turn % kKv;
+      attend(layer, y, c.position + t, kv, c.angles[t], want);
+      double wrong = 0, size = 0;
+      for (int i = kv * 512; i < (kv + 1) * 512; i++) wrong += (double(x[i]) - want[i]) * (double(x[i]) - want[i]), size += double(want[i]) * want[i];
+      checks_.note(Checks::kAttended, std::sqrt(wrong / (size + 1e-9)));
+    }
+  }
+  static float product(const uint8_t* row, const float* x) {       // of a Q4_0 row
+    __m512 a = _mm512_setzero_ps();
+    for (int b = 0; b < kDim; b += 32, row += 18) {
+      alignas(64) float v[32];
+      RowSums::unpack4(row, v);
+      a = _mm512_fmadd_ps(_mm512_load_ps(v), _mm512_loadu_ps(x + b), _mm512_fmadd_ps(_mm512_load_ps(v + 16), _mm512_loadu_ps(x + b + 16), a));
+    }
+    return _mm512_reduce_add_ps(a);
+  }
   // The work behind a step: prepare the next one.
   template <class R> void host(Chunk& c, int l, int step, std::vector<float>* states, R remember) {
     const Layer& layer = layers_[l];
@@ -510,6 +614,7 @@ class Prefill {
     unit.running = &run;
   }
 
+  Checks& checks_;
   xrt::device& device_;
   Layer* layers_;
   int span_, packed_ = 0;                                          // the keys and values before packed_ are ready for the NPU
