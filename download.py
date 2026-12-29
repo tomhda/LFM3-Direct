@@ -17,8 +17,8 @@ FILES = {
 }
 DRAFT = ("https://huggingface.co/LiquidAI/LFM3-1.7B-DFlash2-GGUF/resolve/d061c25fbbc1c516a1e0ff077e0195bf860d2277/LFM3-1.7B-DFlash2-Q4_0.gguf",
          "21f902addbb3c402f022a63fc2b06f94393eccc091de3c9da7f61451ddd63707")
-VERSION, ARCHIVE = "v0.3.0", "lfm3-direct-win-x64.zip"
-PREBUILT = (f"https://github.com/tomhda/LFM3-Direct/releases/download/{VERSION}/{ARCHIVE}", "7456111680b7f4cf6f491371eed10e7bd79bb29605c5d623a770ba07e4ac2ca3")
+VERSION, ARCHIVE = "v0.3.0", "HIJU-win-x64.zip"
+PREBUILT = (f"https://github.com/tomhda/HIJU/releases/download/{VERSION}/{ARCHIVE}", "afe70ac13098c7e5cd3267114e44a97a876f94f060e4dfeee3d66e4484f0eb78")
 RELEASE = BUILD / "release.txt"  # the version of the prebuilt files in build/
 
 

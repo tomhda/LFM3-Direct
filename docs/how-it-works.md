@@ -1,4 +1,4 @@
-# How LFM3-Direct works
+# How HIJU works
 
 [Usage](../README.md) · [日本語](ja/how-it-works.md)
 
@@ -180,12 +180,12 @@ The prefill test first processes other tokens and returns to a saved state, whic
 
 The table compares the number of correct answers with the original model without quantization: the BF16 weights of LFM3-1.7B, computed by transformers in float32. Greedy decoding, no repetition penalty, reasoning disabled.
 
-| Benchmark | Questions | Original model | LFM3-Direct | Difference (95% confidence interval) |
+| Benchmark | Questions | Original model | HIJU | Difference (95% confidence interval) |
 |---|---:|---:|---:|---:|
 | JMMLU | 1,508 | 537 (35.6%) | 559 (37.1%) | +1.5 points (−0.4 to +3.3) |
 | GSM8K | 150 | 116 (77.3%) | 115 (76.7%) | −0.7 points (−6.4 to +5.1) |
 
-- **JMMLU**: every fifth of the 7,536 test questions, without examples. The answer is the choice from A to D with the largest logit. On all 7,536 questions, LFM3-Direct answers 2,904 correctly (38.5%).
+- **JMMLU**: every fifth of the 7,536 test questions, without examples. The answer is the choice from A to D with the largest logit. On all 7,536 questions, HIJU answers 2,904 correctly (38.5%).
 - **GSM8K**: the first 150 test questions. The last number of an answer of up to 512 tokens is graded.
 
 Neither difference is statistically significant. The lower end of the interval for JMMLU is −0.4 points. The interval for GSM8K is wide because of the small number of questions.
@@ -209,11 +209,11 @@ Measured on a Ryzen AI 7 PRO 350 with 32 GB of memory, Windows 11 and NPU driver
 
 ### Comparison
 
-Medians of 4 runs with the ranges in parentheses. All engines had the same prompts, greedy decoding, 128 generated tokens, reasoning disabled and a context length of 4,096. Each run started a new process and processed a short prompt first. FastFlowLM and llama.cpp ran one after another in rotated order. LFM3-Direct ran on another day, each time after the CPU had cooled to 60 °C or less.
+Medians of 4 runs with the ranges in parentheses. All engines had the same prompts, greedy decoding, 128 generated tokens, reasoning disabled and a context length of 4,096. Each run started a new process and processed a short prompt first. FastFlowLM and llama.cpp ran one after another in rotated order. HIJU ran on another day, each time after the CPU had cooled to 60 °C or less.
 
 **Prefill (s)**
 
-| Prompt tokens | LFM3-Direct v0.2.0 (NPU) | FastFlowLM (NPU) | llama.cpp (CPU) | llama.cpp (GPU) |
+| Prompt tokens | HIJU v0.2.0 (NPU) | FastFlowLM (NPU) | llama.cpp (CPU) | llama.cpp (GPU) |
 |---:|---:|---:|---:|---:|
 | 64 | 0.046 (0.044–0.047) | 0.494 (0.472–0.522) | 0.269 (0.241–0.296) | 0.172 (0.166–0.201) |
 | 128 | 0.057 (0.054–0.058) | 0.459 (0.451–0.464) | 0.517 (0.434–0.579) | 0.192 (0.189–0.209) |
@@ -225,7 +225,7 @@ Medians of 4 runs with the ranges in parentheses. All engines had the same promp
 
 **Decode (tok/s)**
 
-| Prompt tokens | LFM3-Direct v0.2.0 (NPU) | FastFlowLM (NPU) | llama.cpp (CPU) | llama.cpp (GPU) |
+| Prompt tokens | HIJU v0.2.0 (NPU) | FastFlowLM (NPU) | llama.cpp (CPU) | llama.cpp (GPU) |
 |---:|---:|---:|---:|---:|
 | 64 | 79.7 (77.9–80.8) | 42.6 (41.5–43.6) | 37.5 (35.9–48.5) | 56.5 (51.6–60.3) |
 | 128 | 89.6 (87.8–90.6) | 43.0 (42.1–44.3) | 36.8 (35.3–46.2) | 48.1 (46.6–50.2) |
@@ -237,7 +237,7 @@ Medians of 4 runs with the ranges in parentheses. All engines had the same promp
 
 **CPU load (cores)**
 
-| Prompt tokens | LFM3-Direct v0.2.0 (NPU) | FastFlowLM (NPU) | llama.cpp (CPU) | llama.cpp (GPU) |
+| Prompt tokens | HIJU v0.2.0 (NPU) | FastFlowLM (NPU) | llama.cpp (CPU) | llama.cpp (GPU) |
 |---:|---:|---:|---:|---:|
 | 64 | 0.5 | 0.9 | 4.5 | 0.5 |
 | 128 | 0.5 | 0.2 | 4.7 | 0.5 |
@@ -250,7 +250,7 @@ Medians of 4 runs with the ranges in parentheses. All engines had the same promp
 - **CPU load** is the CPU time of the process during prefill and decode, divided by the elapsed time.
 - **FastFlowLM** 1.0.17 ran `lfm3:1.7b` through `flm serve` with `--prefix-slots 0`. The values are `prefill_duration_ttft` and `decoding_speed_tps` from the API response. It processes prompts below 128 tokens on the CPU.
 - **llama.cpp** b13721 ran the same GGUF file through `llama-server` with `cache_prompt` disabled. The values are `timings` from the API response. The CPU run used 4 threads for decode and 8 for prefill, the fastest of three settings. The GPU run used the Vulkan backend on the integrated Radeon 860M with all layers offloaded.
-- **LFM3-Direct** values are the time of `Engine.read()` and the rate of `Engine.step()`. They include correct predictions of the next token: 128 tokens took 101–120 forward passes.
+- **HIJU** values are the time of `Engine.read()` and the rate of `Engine.step()`. They include correct predictions of the next token: 128 tokens took 101–120 forward passes.
 - Windows execution speed throttling was disabled for all processes. The Windows power plan was Balanced on AC power.
 
 ### Decode by context length
