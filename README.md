@@ -1,18 +1,20 @@
-# HIJU
+# LFM3-Direct
 
-Inference engine for AMD Ryzen AI NPUs (XDNA 2).
+> Development continues in [HIJU](https://github.com/tomhda/HIJU). This repository preserves LFM3-Direct and its releases.
 
-[日本語](docs/ja/README.md) · [How it works](docs/how-it-works.md) · [Teaser · 31 s · 1080p](https://github.com/tomhda/HIJU/releases/download/v0.3.0/HIJU-Overdrive.mp4)
+LFM3-1.7B inference engine for the AMD Ryzen AI NPU (XDNA 2).
+
+[日本語](docs/ja/README.md) · [How it works](docs/how-it-works.md)
 
 It runs [LiquidAI/LFM3-1.7B-GGUF](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF) (Q4_0) directly on its own NPU kernels, without FastFlowLM or Ryzen AI Software.
 
 ## Performance
 
-Ryzen AI 7 PRO 350 (Radeon 860M), NPU power mode Performance. With the power mode Default, the results of HIJU and Artlite differ by about 2% or less. All engines except FastFlowLM run the same GGUF file.
+Ryzen AI 7 PRO 350 (Radeon 860M), NPU power mode Performance. With the power mode Default, the results of LFM3-Direct and Artlite differ by about 2% or less. All engines except FastFlowLM run the same GGUF file.
 
 **Prefill**
 
-| Tokens | HIJU<br>NPU | [Artlite](https://github.com/artlite-project/artlite) 7fdc7cc<br>NPU | FastFlowLM 1.0.17<br>NPU | llama.cpp b13721<br>CPU | llama.cpp b13721<br>integrated GPU (Vulkan) |
+| Tokens | LFM3-Direct<br>NPU | [Artlite](https://github.com/artlite-project/artlite) 7fdc7cc<br>NPU | FastFlowLM 1.0.17<br>NPU | llama.cpp b13721<br>CPU | llama.cpp b13721<br>integrated GPU (Vulkan) |
 |---:|---:|---:|---:|---:|---:|
 | 128 | 55 ms<br>2,340 tok/s | **40 ms**<br>3,200 tok/s | 459 ms<br>279 tok/s | 517 ms<br>248 tok/s | 192 ms<br>667 tok/s |
 | 512 | 89 ms<br>5,740 tok/s | **78 ms**<br>6,540 tok/s | 580 ms<br>883 tok/s | 1,919 ms<br>267 tok/s | 592 ms<br>865 tok/s |
@@ -21,7 +23,7 @@ Ryzen AI 7 PRO 350 (Radeon 860M), NPU power mode Performance. With the power mod
 
 **Total time of prefill and decode, decode speed**
 
-| Prompt | Answer | HIJU | HIJU<br>+ DFlash2 | Artlite 7fdc7cc | FastFlowLM 1.0.17 | FastFlowLM 1.0.17<br>+ DSpark |
+| Prompt | Answer | LFM3-Direct | LFM3-Direct<br>+ DFlash2 | Artlite 7fdc7cc | FastFlowLM 1.0.17 | FastFlowLM 1.0.17<br>+ DSpark |
 |---|---|---:|---:|---:|---:|---:|
 | Question, 17–26 tokens | Explanation, 200 tokens | 2.49 s<br>81 tok/s | **1.66 s**<br>121 tok/s | 3.31 s<br>61 tok/s | 4.75 s<br>44 tok/s | 5.46 s<br>38 tok/s |
 | Document, 512 tokens | Summary, 200 tokens | 2.35 s<br>88 tok/s | **1.52 s**<br>139 tok/s | 2.50 s<br>82 tok/s | 5.20 s<br>43 tok/s | 5.72 s<br>39 tok/s |
@@ -30,7 +32,7 @@ Ryzen AI 7 PRO 350 (Radeon 860M), NPU power mode Performance. With the power mod
 | Text to correct, 416 tokens | 380 tokens | 0.79 s<br>529 tok/s | **0.67 s**<br>641 tok/s | 2.23 s<br>176 tok/s | 9.43 s<br>43 tok/s | 10.56 s<br>38 tok/s |
 | Code to rewrite, 986 tokens | 900 tokens | **0.95 s**<br>1,110 tok/s | **0.96 s**<br>1,100 tok/s | 4.73 s<br>196 tok/s | 22.08 s<br>42 tok/s | 15.51 s<br>62 tok/s |
 
-Averages of 2 runs with greedy decoding, no repetition penalty and reasoning disabled. The average CPU load was 0.8 cores for HIJU, 1.4 cores with DFlash2 and 0.1 cores for Artlite. HIJU + DFlash2 uses speculative decoding ([`--draft`](#usage)). FastFlowLM is `lfm3:1.7b`; FastFlowLM + DSpark is `lfm3-dspark:1.7b`, which uses speculative decoding. FastFlowLM times are based on the durations returned by its API. Runs with an answer shorter than 200 tokens are scaled to 200 tokens. In "Code to rewrite", HIJU returned the code without the requested renaming, so this row shows the speed of writing 900 tokens of existing code.
+Averages of 2 runs with greedy decoding, no repetition penalty and reasoning disabled. The average CPU load was 0.8 cores for LFM3-Direct, 1.4 cores with DFlash2 and 0.1 cores for Artlite. LFM3-Direct + DFlash2 uses speculative decoding ([`--draft`](#usage)). FastFlowLM is `lfm3:1.7b`; FastFlowLM + DSpark is `lfm3-dspark:1.7b`, which uses speculative decoding. FastFlowLM times are based on the durations returned by its API. Runs with an answer shorter than 200 tokens are scaled to 200 tokens. In "Code to rewrite", LFM3-Direct returned the code without the requested renaming, so this row shows the speed of writing 900 tokens of existing code.
 
 [Results by prompt length, context length and type of answer](docs/how-it-works.md#performance) · [Accuracy against transformers](docs/how-it-works.md#accuracy)
 
@@ -44,14 +46,14 @@ Averages of 2 runs with greedy decoding, no repetition penalty and reasoning dis
 ## Setup
 
 ```powershell
-git clone https://github.com/tomhda/HIJU.git
-cd HIJU
+git clone https://github.com/tomhda/LFM3-Direct.git
+cd LFM3-Direct
 py -3.12 -m venv .venv
 .venv\Scripts\python -m pip install -r requirements.txt
 .venv\Scripts\python download.py
 ```
 
-`download.py` fetches the weights and the tokenizer (1.1 GB) and the prebuilt NPU kernels and `engine.dll` from the [releases](https://github.com/tomhda/HIJU/releases). To compile them yourself, see [Build from source](#build-from-source).
+`download.py` fetches the weights and the tokenizer (1.1 GB) and the prebuilt NPU kernels and `engine.dll` from the [releases](https://github.com/tomhda/LFM3-Direct/releases). To compile them yourself, see [Build from source](#build-from-source).
 
 To use speculative decoding, also download the draft model [LFM3-1.7B-DFlash2](https://huggingface.co/LiquidAI/LFM3-1.7B-DFlash2-GGUF) (Q4_0, 232 MB):
 

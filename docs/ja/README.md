@@ -1,18 +1,20 @@
-# HIJU
+# LFM3-Direct
 
-AMD Ryzen AI NPU（XDNA 2）向けの推論エンジン。
+> 開発は [HIJU](https://github.com/tomhda/HIJU) で継続しています。ここでは LFM3-Direct のソースコードと旧版の配布ファイルを保管しています。
 
-[English](../../README.md) · [仕組み](how-it-works.md) · [ティーザー映像（31秒・1080p）](https://github.com/tomhda/HIJU/releases/download/v0.3.0/HIJU-Overdrive.mp4)
+AMD Ryzen AI NPU（XDNA 2）向けの LFM3-1.7B 専用推論エンジン。
+
+[English](../../README.md) · [仕組み](how-it-works.md)
 
 [LiquidAI/LFM3-1.7B-GGUF](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF)（Q4_0）を直接読み込む。NPU カーネルは独自の実装で、FastFlowLM と Ryzen AI Software を必要としない。
 
 ## 性能
 
-Ryzen AI 7 PRO 350（Radeon 860M）、NPU の電源モード Performance。HIJU と Artlite は、電源モード Default でも差が約 2% 以内。FastFlowLM 以外は同じ GGUF を使う。
+Ryzen AI 7 PRO 350（Radeon 860M）、NPU の電源モード Performance。LFM3-Direct と Artlite は、電源モード Default でも差が約 2% 以内。FastFlowLM 以外は同じ GGUF を使う。
 
 **prefill**
 
-| トークン数 | HIJU<br>NPU | [Artlite](https://github.com/artlite-project/artlite) 7fdc7cc<br>NPU | FastFlowLM 1.0.17<br>NPU | llama.cpp b13721<br>CPU | llama.cpp b13721<br>内蔵 GPU（Vulkan） |
+| トークン数 | LFM3-Direct<br>NPU | [Artlite](https://github.com/artlite-project/artlite) 7fdc7cc<br>NPU | FastFlowLM 1.0.17<br>NPU | llama.cpp b13721<br>CPU | llama.cpp b13721<br>内蔵 GPU（Vulkan） |
 |---:|---:|---:|---:|---:|---:|
 | 128 | 55 ms<br>2,340 tok/s | **40 ms**<br>3,200 tok/s | 459 ms<br>279 tok/s | 517 ms<br>248 tok/s | 192 ms<br>667 tok/s |
 | 512 | 89 ms<br>5,740 tok/s | **78 ms**<br>6,540 tok/s | 580 ms<br>883 tok/s | 1,919 ms<br>267 tok/s | 592 ms<br>865 tok/s |
@@ -21,7 +23,7 @@ Ryzen AI 7 PRO 350（Radeon 860M）、NPU の電源モード Performance。HIJU 
 
 **prefill と decode の合計時間、decode の速度**
 
-| プロンプト | 回答 | HIJU | HIJU<br>+ DFlash2 | Artlite 7fdc7cc | FastFlowLM 1.0.17 | FastFlowLM 1.0.17<br>+ DSpark |
+| プロンプト | 回答 | LFM3-Direct | LFM3-Direct<br>+ DFlash2 | Artlite 7fdc7cc | FastFlowLM 1.0.17 | FastFlowLM 1.0.17<br>+ DSpark |
 |---|---|---:|---:|---:|---:|---:|
 | 17〜26 トークンの質問 | 説明文 200 トークン | 2.49 秒<br>81 tok/s | **1.66 秒**<br>121 tok/s | 3.31 秒<br>61 tok/s | 4.75 秒<br>44 tok/s | 5.46 秒<br>38 tok/s |
 | 512 トークンの文書 | 要約 200 トークン | 2.35 秒<br>88 tok/s | **1.52 秒**<br>139 tok/s | 2.50 秒<br>82 tok/s | 5.20 秒<br>43 tok/s | 5.72 秒<br>39 tok/s |
@@ -30,7 +32,7 @@ Ryzen AI 7 PRO 350（Radeon 860M）、NPU の電源モード Performance。HIJU 
 | 416 トークンの文章の修正 | 380 トークン | 0.79 秒<br>529 tok/s | **0.67 秒**<br>641 tok/s | 2.23 秒<br>176 tok/s | 9.43 秒<br>43 tok/s | 10.56 秒<br>38 tok/s |
 | 986 トークンのコードの書き写し | 900 トークン | **0.95 秒**<br>1,110 tok/s | **0.96 秒**<br>1,100 tok/s | 4.73 秒<br>196 tok/s | 22.08 秒<br>42 tok/s | 15.51 秒<br>62 tok/s |
 
-貪欲法、繰り返しペナルティなし、思考モード無効で測定した 2 回の平均。平均の CPU 負荷は、HIJU が 0.8 コア、DFlash2 の使用時が 1.4 コア、Artlite が 0.1 コア。HIJU + DFlash2 は投機的デコードを使う（[`--draft`](#使い方)）。FastFlowLM は `lfm3:1.7b`、FastFlowLM + DSpark は投機的デコードを使う `lfm3-dspark:1.7b`。FastFlowLM の値は API が返す時間から求めた。回答が 200 トークンより短い回は、200 トークンの時間に換算した。「コードの書き写し」では、HIJU は指示された改名をせずに元のコードを返した。この行は、既存のコード 900 トークンを書き出す速さを示す。
+貪欲法、繰り返しペナルティなし、思考モード無効で測定した 2 回の平均。平均の CPU 負荷は、LFM3-Direct が 0.8 コア、DFlash2 の使用時が 1.4 コア、Artlite が 0.1 コア。LFM3-Direct + DFlash2 は投機的デコードを使う（[`--draft`](#使い方)）。FastFlowLM は `lfm3:1.7b`、FastFlowLM + DSpark は投機的デコードを使う `lfm3-dspark:1.7b`。FastFlowLM の値は API が返す時間から求めた。回答が 200 トークンより短い回は、200 トークンの時間に換算した。「コードの書き写し」では、LFM3-Direct は指示された改名をせずに元のコードを返した。この行は、既存のコード 900 トークンを書き出す速さを示す。
 
 [プロンプト長、コンテキスト長、回答の種類ごとの結果](how-it-works.md#性能) · [transformers との精度の比較](how-it-works.md#精度)
 
@@ -44,14 +46,14 @@ Ryzen AI 7 PRO 350（Radeon 860M）、NPU の電源モード Performance。HIJU 
 ## セットアップ
 
 ```powershell
-git clone https://github.com/tomhda/HIJU.git
-cd HIJU
+git clone https://github.com/tomhda/LFM3-Direct.git
+cd LFM3-Direct
 py -3.12 -m venv .venv
 .venv\Scripts\python -m pip install -r requirements.txt
 .venv\Scripts\python download.py
 ```
 
-`download.py` は、重みとトークナイザー（1.1 GB）と、ビルド済みの NPU カーネルと `engine.dll`（[リリース](https://github.com/tomhda/HIJU/releases)）を取得する。自分でコンパイルする手順は「[ソースからのビルド](#ソースからのビルド)」にある。
+`download.py` は、重みとトークナイザー（1.1 GB）と、ビルド済みの NPU カーネルと `engine.dll`（[リリース](https://github.com/tomhda/LFM3-Direct/releases)）を取得する。自分でコンパイルする手順は「[ソースからのビルド](#ソースからのビルド)」にある。
 
 投機的デコードを使う場合は、ドラフトモデル [LFM3-1.7B-DFlash2](https://huggingface.co/LiquidAI/LFM3-1.7B-DFlash2-GGUF)（Q4_0、232 MB）も取得する。
 
